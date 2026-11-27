@@ -54,6 +54,16 @@ P2PK_U = bytes([65]) + PUB_U + bytes([OP_CHECKSIG])
 P2WSH_OUT = b"\x00\x20" + bytes.fromhex(
     "4ae81572f06e1b88fd5ced7a1a000945432e83e1551e6f721ee9c00b8cc33260")
 
+# R3 night-1 (seed 739943) minimised case for row R51
+# ``mempool/verdict/accept|nonstandard``.
+R51_MINIMISED_HEX = (
+    "0200000001961be011e5bda0341f755865db16b609e2560d9e790402b5b53e4de48a7a"
+    "e0b90000000048473044022004f9ee154e209bc895de1e35996ebc90685b47c269fa9a"
+    "3ee32113920fd8a43602205974482c4509c0ca774cc67ac5f8ed6e3304fd01256e1ef1"
+    "1466aa6596320edf01feffffff01d07e0100000000002200204ae81572f06e1b88fd5c"
+    "ed7a1a000945432e83e1551e6f721ee9c00b8cc3326000000000"
+)
+
 
 def _dsha(b: bytes) -> bytes:
     return hashlib.sha256(hashlib.sha256(b).digest()).digest()
@@ -191,6 +201,29 @@ def test_signed_p2pk_spend_is_accepted(spk: bytes) -> None:
     ok, err = pool.add_transaction(tx, HEIGHT)
     assert (ok, err) == (True, ""), err
     assert tx.txid in pool.transactions
+
+
+def test_r51_minimised_case_is_accepted() -> None:
+    """The fuzzer's minimised R51 spend, byte for byte (166 B, ``bare
+    script=[<pk> CHECKSIG] sig=[<sig>]``).  The generator's ``<pk>`` is the
+    secp256k1 generator point (private key 1), compressed; the coin is
+    100 000 sat.  Core v31.1 accepts it; master refused it
+    ``bad-txns-nonstandard-inputs``."""
+    from ouroboros.p2p_messages import TxMessage
+
+    tx = TxMessage.from_payload(bytes.fromhex(R51_MINIMISED_HEX)).transaction
+    prevout = tx.inputs[0]
+    g = PrivateKey((1).to_bytes(32, "big")).public_key.format(compressed=True)
+    spk = bytes([33]) + g + bytes([OP_CHECKSIG])
+    db = _StubDB({
+        (prevout.prev_txid, prevout.prev_vout): {
+            "value": FUND_VALUE, "script_pubkey": spk,
+            "height": HEIGHT - 1_000, "is_coinbase": False},
+    })
+    pool = Mempool(validator=TransactionValidator(db=db, network="regtest"),
+                   max_size=300_000_000, require_standard=True, full_rbf=True)
+    ok, err = pool.add_transaction(tx, HEIGHT)
+    assert (ok, err) == (True, ""), err
 
 
 def test_creating_p2pk_output_is_standard() -> None:
