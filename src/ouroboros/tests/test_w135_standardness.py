@@ -257,16 +257,13 @@ def test_w135_g6_p2pkh_p2sh_segwit_outputs_standard() -> None:
     assert mempool_mod._is_standard_output_type(MULTI_2_OF_3)  # 2-of-3 is standard in Core
 
 
-@pytest.mark.xfail(
-    reason="W135 BUG-3 (P0-CDIV): P2PK output (<pubkey> OP_CHECKSIG) "
-           "not recognized. Core's MatchPayToPubkey (solver.cpp:36-47) "
-           "+ Solver returns TxoutType::PUBKEY; IsStandard accepts. "
-           "ouroboros rejects as non-standard. Cross-impl divergence "
-           "on sendrawtransaction.",
-    strict=True,
-)
 def test_w135_g12_p2pk_output_recognized_bug3() -> None:
-    """G12 (BUG-3 P0-CDIV): P2PK output recognized as standard."""
+    """G12 (BUG-3 P0-CDIV, FIXED): P2PK output recognized as standard.
+
+    Core's MatchPayToPubkey (solver.cpp:36-47) + Solver returns
+    TxoutType::PUBKEY; IsStandard accepts.  Was a strict xfail until the
+    PUBKEY arm landed in _is_standard_output_type.
+    """
     assert mempool_mod._is_standard_output_type(P2PK_COMPRESSED_SPK), (
         "G12: <33-byte-compressed-pubkey> OP_CHECKSIG should be standard (TxoutType::PUBKEY) "
         "per Core MatchPayToPubkey (solver.cpp:36-47)"

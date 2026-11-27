@@ -1059,7 +1059,8 @@ def _pubkey_valid_size(data: bytes) -> bool:
 
     A serialized pubkey's length must be exactly determined by its header byte:
     33 bytes (compressed, header 0x02/0x03) or 65 bytes (uncompressed, header
-    0x04/0x06/0x07).  Used only by the bare-multisig relay-standardness matcher.
+    0x04/0x06/0x07).  Used by the P2PK and bare-multisig relay-standardness
+    matchers.
     """
     if len(data) == 0:
         return False
@@ -1271,6 +1272,7 @@ def _is_standard_output_type(script_pubkey: bytes) -> bool:
     - P2TR: OP_1 <32 bytes> (34 bytes)
     - P2A: OP_1 <2 bytes> (4 bytes)
     - OP_RETURN: OP_RETURN ... (any length) — only if tail is push-only
+    - P2PK: <33|65-byte pubkey> OP_CHECKSIG (35 or 67 bytes)
     - Bare multisig (rare but standard)
 
     Reference: Bitcoin Core script/solver.cpp Solver()
@@ -1335,6 +1337,17 @@ def _is_standard_output_type(script_pubkey: bytes) -> bool:
     # ever change; harmless and self-documenting.
     if is_pay_to_anchor(script_pubkey):
         return True
+
+    # P2PK: <33|65-byte pubkey> OP_CHECKSIG.  Core's Solver checks this right
+    # after NULL_DATA (script/solver.cpp MatchPayToPubkey): the script is
+    # exactly 0x41 <65 bytes> 0xac or 0x21 <33 bytes> 0xac, and the key passes
+    # CPubKey::ValidSize (header byte fixes the length).  TxoutType::PUBKEY is
+    # standard as an output (policy.cpp IsStandard) and as a spent prevout
+    # (ValidateInputsStandardness).  RELAY POLICY ONLY.
+    n_spk = len(script_pubkey)
+    if (n_spk in (35, 67) and script_pubkey[0] == n_spk - 2
+            and script_pubkey[-1] == 0xac):
+        return _pubkey_valid_size(script_pubkey[1:-1])
 
     # Bare multisig: OP_m <pubkey>... OP_n OP_CHECKMULTISIG.
     # Faithful to Core's Solver -> MatchMultisig (script/solver.cpp:85-105) +
@@ -1536,8 +1549,8 @@ def _validate_inputs_standardness(
     Gates enforced (Core parity, in order):
       G1  Every spent prevScript must be a standard output type (Solver result
           != NONSTANDARD).  Rejects spending of arbitrary scripts and
-          witness_unknown (anything but P2PKH / P2SH / P2WPKH / P2WSH / P2TR /
-          P2A / bare-multisig / OP_RETURN).
+          witness_unknown (anything but P2PK / P2PKH / P2SH / P2WPKH / P2WSH /
+          P2TR / P2A / bare-multisig / OP_RETURN).
       G2  WITNESS_UNKNOWN inputs (witness version 2..16 / non-standard program
           length) are rejected even though they may be IsStandard.
       G3  For P2SH inputs, the redeem script (last push of the scriptSig)
@@ -1596,7 +1609,7 @@ def _validate_inputs_standardness(
 
         # G1: prevScript type must be standard.  We treat
         # _is_standard_output_type() as the Solver-equivalent for the
-        # non-witness patterns (P2PKH, P2SH, bare multisig, OP_RETURN).
+        # non-witness patterns (P2PK, P2PKH, P2SH, bare multisig, OP_RETURN).
         if not _is_standard_output_type(prev_spk):
             return False, (
                 f"bad-txns-nonstandard-inputs: input {idx} script unknown"
