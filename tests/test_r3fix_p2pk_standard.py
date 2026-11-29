@@ -168,9 +168,17 @@ def test_p2pk_output_is_standard_type(spk: bytes) -> None:
                  id="65_bytes_header_02"),
     pytest.param(bytes([33, 0x05]) + b"\x55" * 32 + bytes([OP_CHECKSIG]),
                  id="33_bytes_header_05"),
+    # Right total length (35 / 67), valid-size key slice and OP_CHECKSIG,
+    # but first byte is OP_DUP (0x76) instead of the push length (33 / 65):
+    # pins script_pubkey[0] == n_spk - 2 in MatchPayToPubkey.
+    pytest.param(b"\x76" + PUB_C + bytes([OP_CHECKSIG]),
+                 id="bad_push_opcode_35_compressed"),
+    pytest.param(b"\x76" + PUB_U + bytes([OP_CHECKSIG]),
+                 id="bad_push_opcode_67_uncompressed"),
     # Wrong trailing opcode (CHECKSIGVERIFY).
     pytest.param(bytes([33]) + PUB_C + b"\xad", id="checksigverify"),
-    # Key pushed with PUSHDATA1: MatchPayToPubkey needs script[0] == size.
+    pytest.param(bytes([65]) + PUB_U + b"\xad", id="checksigverify_67"),
+    # Key pushed with PUSHDATA1 (36 bytes total).
     pytest.param(b"\x4c\x21" + PUB_C + bytes([OP_CHECKSIG]),
                  id="pushdata1_push"),
     # Trailing byte after OP_CHECKSIG / truncated key.
@@ -291,10 +299,19 @@ def test_pubkeytype_p2pk_spend_reaches_the_script_check() -> None:
     assert err == SCRIPT_FAILED, err
 
 
-def test_nonstandard_p2pk_lookalike_spend_still_refused() -> None:
-    """Control: a 33-byte push with a 0x04 header is not PUBKEY in Core, so
-    spending it is still ``bad-txns-nonstandard-inputs``."""
-    spk = bytes([33, 0x04]) + b"\x55" * 32 + bytes([OP_CHECKSIG])
+@pytest.mark.parametrize("spk", [
+    pytest.param(bytes([33, 0x04]) + b"\x55" * 32 + bytes([OP_CHECKSIG]),
+                 id="33_bytes_header_04"),
+    pytest.param(b"\x76" + PUB_C + bytes([OP_CHECKSIG]),
+                 id="bad_push_opcode_35_compressed"),
+    pytest.param(b"\x76" + PUB_U + bytes([OP_CHECKSIG]),
+                 id="bad_push_opcode_67_uncompressed"),
+    pytest.param(bytes([33]) + PUB_C + b"\xad", id="checksigverify"),
+])
+def test_nonstandard_p2pk_lookalike_spend_still_refused(spk: bytes) -> None:
+    """Control: non-PUBKEY lookalikes (wrong key header, wrong leading push
+    opcode at length 35/67, or OP_CHECKSIGVERIFY) are NONSTANDARD in Core, so
+    spending any of them is refused ``bad-txns-nonstandard-inputs``."""
     pool = _pool(spk)
     tx = _finish(_unsigned(spk), _push(b"\x30\x01\x00\x01"))
     ok, err = pool.add_transaction(tx, HEIGHT)
