@@ -996,6 +996,15 @@ class BlockSync:
         # give-ups (abandoned requests), which must never punish a peer.
         self._failed_blocks: set[bytes] = set()
         self._failed_order: deque[bytes] = deque()
+        # Separate capacity from _perm_rejected_max (10k): an IBD header queue
+        # holds 50k+ descendants above tip+1, so sharing the 10k FIFO caused
+        # InvalidBlockFound to self-evict the failed root and early children.
+        self._failed_blocks_max: int = 200_000
+        # Consensus-verdict roots (BLOCK_FAILED_VALID); pinned in _failed_blocks
+        # so descendant cascades cannot evict the invalid block itself.
+        self._failed_roots: set[bytes] = set()
+        self._failed_roots_order: deque[bytes] = deque()
+        self._failed_roots_max: int = 10_000
         # prev hash of each failed block where known, so ReconsiderBlock can
         # find the failed descendants / ancestors of a block (Core walks
         # m_block_index with GetAncestor; we walk the bounded failed set).
@@ -1332,26 +1341,74 @@ class BlockSync:
         self._perm_rejected_blocks.add(block_hash)
         self._perm_rejected_order.append(block_hash)
 
-    def _mark_block_failed(self, block_hash: bytes, prev: bytes | None = None) -> None:
+    def _ensure_failed_state(self) -> None:
+        """Lazily initialize failed-block sets for ``BlockSync.__new__`` doubles."""
+        if not hasattr(self, "_perm_rejected_blocks"):
+            self._perm_rejected_blocks = set()
+            self._perm_rejected_order = []
+            self._perm_rejected_max = 10000
+        if not hasattr(self, "_failed_blocks"):
+            self._failed_blocks = set()
+        if not hasattr(self, "_failed_order"):
+            self._failed_order = deque()
+        if not hasattr(self, "_failed_blocks_max"):
+            self._failed_blocks_max = 200_000
+        if not hasattr(self, "_failed_roots"):
+            self._failed_roots = set()
+        if not hasattr(self, "_failed_roots_order"):
+            self._failed_roots_order = deque()
+        if not hasattr(self, "_failed_roots_max"):
+            self._failed_roots_max = 10_000
+        if not hasattr(self, "_failed_prev"):
+            self._failed_prev = {}
+        if not hasattr(self, "_rpc_invalidated"):
+            self._rpc_invalidated = set()
+
+    def _mark_block_failed(
+        self,
+        block_hash: bytes,
+        prev: bytes | None = None,
+        *,
+        is_root: bool = False,
+    ) -> None:
         """BLOCK_FAILED_VALID / BLOCK_FAILED_CHILD for *block_hash*: never
         fetched again (perm-reject gate) and its header is refused
-        (``duplicate-invalid`` / ``bad-prevblk``).  Bounded FIFO like the
-        perm-reject set."""
+        (``duplicate-invalid`` / ``bad-prevblk``).  Bounded FIFO; consensus
+        verdict roots (``is_root=True``) and RPC-invalidated roots stay pinned
+        against eviction by descendant cascades."""
+        self._ensure_failed_state()
         self._mark_perm_rejected(block_hash)
         if prev is not None:
             self._failed_prev[block_hash] = bytes(prev)
+        if is_root and block_hash not in self._failed_roots:
+            roots_cap = getattr(self, "_failed_roots_max", 10_000)
+            if len(self._failed_roots_order) >= roots_cap:
+                ev_root = self._failed_roots_order.popleft()
+                self._failed_roots.discard(ev_root)
+            self._failed_roots.add(block_hash)
+            self._failed_roots_order.append(block_hash)
         if block_hash in self._failed_blocks:
             return
-        if len(self._failed_order) >= self._perm_rejected_max:
-            ev = self._failed_order.popleft()
-            self._failed_blocks.discard(ev)
-            self._failed_prev.pop(ev, None)
+        cap = getattr(self, "_failed_blocks_max", 200_000)
+        if len(self._failed_order) >= cap:
+            for _ in range(len(self._failed_order)):
+                ev = self._failed_order.popleft()
+                if ev in self._failed_roots or ev in self._rpc_invalidated:
+                    self._failed_order.append(ev)
+                    continue
+                self._failed_blocks.discard(ev)
+                self._failed_prev.pop(ev, None)
+                break
         self._failed_blocks.add(block_hash)
         self._failed_order.append(block_hash)
 
     def is_block_failed(self, block_hash: bytes) -> bool:
         """Core ``nStatus & BLOCK_FAILED_MASK`` for a hash this node knows."""
-        return block_hash in self._failed_blocks or block_hash in self._rpc_invalidated
+        return (
+            block_hash in getattr(self, "_failed_blocks", ())
+            or block_hash in getattr(self, "_failed_roots", ())
+            or block_hash in getattr(self, "_rpc_invalidated", ())
+        )
 
     def invalidate_from_rpc(self, block_hash: bytes, descendants=(), prev=None) -> int:
         """RPC ``invalidateblock`` -> Core ``InvalidateBlock`` +
@@ -1589,7 +1646,8 @@ class BlockSync:
         can be fetched / connected again.  ``get_prev(hash)`` resolves a
         parent the failed set does not know (block store header).
         Returns the set of hashes whose marks were cleared."""
-        failed = self._failed_blocks | self._rpc_invalidated
+        self._ensure_failed_state()
+        failed = self._failed_blocks | self._failed_roots | self._rpc_invalidated
 
         def prev_of(h):
             p = self._failed_prev.get(h)
@@ -1623,6 +1681,7 @@ class BlockSync:
             if h in failed or h in self._perm_rejected_blocks:
                 cleared.add(h)
             self._failed_blocks.discard(h)
+            self._failed_roots.discard(h)
             self._rpc_invalidated.discard(h)
             self._failed_prev.pop(h, None)
             if h in self._perm_rejected_blocks:
@@ -1634,13 +1693,22 @@ class BlockSync:
             self._block_request_attempts.pop(h, None)
         if cleared:
             self._failed_order = deque(x for x in self._failed_order if x in self._failed_blocks)
+            self._failed_roots_order = deque(
+                x for x in self._failed_roots_order if x in self._failed_roots
+            )
             self._validated_headers.clear()
             self._header_sync_peer = None
             self._header_sync_time = 0.0
         return cleared
 
     def _invalid_block_found(
-        self, block_hash: bytes, reason: str, descendants=(), verdict: bool = True
+        self,
+        block_hash: bytes,
+        reason: str,
+        descendants=(),
+        verdict: bool = True,
+        *,
+        prev: bytes | None = None,
     ) -> int:
         """Core ``Chainstate::InvalidBlockFound`` + ``InvalidChainFound``
         (validation.cpp): mark the block that failed a consensus check
@@ -1654,42 +1722,83 @@ class BlockSync:
         == "verdict"); BLOCK_MUTATED and cannot-decide errors are not marked.
         Returns the number of hashes marked.
         """
-        failed: list[bytes] = [block_hash]
-        for idx, (h, _hdr) in enumerate(self._validated_headers):
-            if h == block_hash:
-                _prev = block_hash
-                for x, _xh in self._validated_headers[idx + 1:]:
-                    failed.append(x)
-                    self._failed_prev[x] = _prev
-                    _prev = x
-                self._validated_headers = self._validated_headers[:idx]
-                break
-        failed.extend(descendants)
+        self._ensure_failed_state()
+        if isinstance(prev, (bytes, bytearray)):
+            self._failed_prev[block_hash] = bytes(prev)
+        seeds: list[bytes] = [block_hash]
+        val_hdrs = getattr(self, "_validated_headers", None)
+        if val_hdrs:
+            for idx, (h, _hdr) in enumerate(val_hdrs):
+                if h == block_hash:
+                    _root_prev = getattr(_hdr, "prev_blockhash", None)
+                    if isinstance(_root_prev, (bytes, bytearray)):
+                        self._failed_prev.setdefault(block_hash, bytes(_root_prev))
+                    _prev = block_hash
+                    for x, _xh in val_hdrs[idx + 1:]:
+                        seeds.append(x)
+                        self._failed_prev[x] = _prev
+                        _prev = x
+                    self._validated_headers = val_hdrs[:idx]
+                    break
+        for _d in descendants:
+            if isinstance(_d, tuple) and len(_d) == 2:
+                _dh, _dp = _d
+                if isinstance(_dp, (bytes, bytearray)):
+                    self._failed_prev[_dh] = bytes(_dp)
+                seeds.append(_dh)
+            else:
+                seeds.append(_d)
+        fork_prev_map = getattr(self, "_fork_header_prev", {})
         children: dict[bytes, list[bytes]] = defaultdict(list)
-        for child, prev in self._fork_header_prev.items():
+        for child, prev in fork_prev_map.items():
             children[prev].append(child)
+        ordered: list[bytes] = []
         seen: set[bytes] = set()
-        stack = list(failed)
-        while stack:
-            h = stack.pop()
+        bfs = deque(seeds)
+        while bfs:
+            h = bfs.popleft()
             if h in seen:
                 continue
             seen.add(h)
-            stack.extend(children.get(h, ()))
-        for h in seen:
-            self._mark_block_failed(h, self._fork_header_prev.get(h))
-            self._buffer_remove(h)
-            self._compact_origin_hashes.discard(h)
-            self._fork_headers.pop(h, None)
-            self._fork_block_bytes.pop(h, None)
-            self._fork_header_prev.pop(h, None)
-            self._fork_getheaders_sent.pop(h, None)
-            self._fork_recheck_state.pop(h, None)
-            if self._side_branch_buffer is not None:
-                self._side_branch_buffer.pop(h, None)
-        self._fork_store_generation += 1
+            ordered.append(h)
+            for c in children.get(h, ()):
+                if c not in seen:
+                    self._failed_prev.setdefault(c, h)
+                    bfs.append(c)
+        # Mark in reverse topological order (farthest descendants first, root
+        # last) so that even in the 10k _perm_rejected_blocks FIFO, block_hash
+        # and its chain-closest children are newest and never evicted by
+        # far-ahead descendants.  Also abandon any in-flight block requests so
+        # timeout handling cannot re-request a failed block or descendant.
+        for h in reversed(ordered):
+            self._mark_block_failed(
+                h,
+                fork_prev_map.get(h) or self._failed_prev.get(h),
+                is_root=(h == block_hash and verdict),
+            )
+            if hasattr(self, "requested_blocks"):
+                self._abandon_block_request(h)
+            if hasattr(self, "_block_source_peer_addr"):
+                self._block_source_peer_addr.pop(h, None)
+            if hasattr(self, "_ibd_block_buffer"):
+                self._buffer_remove(h)
+            if hasattr(self, "_compact_origin_hashes"):
+                self._compact_origin_hashes.discard(h)
+            for _map_attr in (
+                "_fork_headers",
+                "_fork_block_bytes",
+                "_fork_header_prev",
+                "_fork_getheaders_sent",
+                "_fork_recheck_state",
+                "_side_branch_buffer",
+                "orphan_blocks",
+            ):
+                _m = getattr(self, _map_attr, None)
+                if _m is not None:
+                    _m.pop(h, None)
+        self._fork_store_generation = getattr(self, "_fork_store_generation", 0) + 1
         if verdict:
-            self.invalid_blocks_found += 1
+            self.invalid_blocks_found = getattr(self, "invalid_blocks_found", 0) + 1
         logger.warning(
             "InvalidBlockFound: block %s... %s (%s); marked "
             "failed with %d descendant(s) — never re-requested",
@@ -1764,14 +1873,21 @@ class BlockSync:
         pins zombie Peers), ``_w77_first_request_time`` and the attempt
         counter bounded.  Idempotent; safe on unknown hashes.
         """
-        self.requested_blocks.pop(block_hash, None)
-        self._block_request_peer.pop(block_hash, None)
-        self._h1_last_issue.pop(block_hash, None)
-        self._last_stalled_peer.pop(block_hash, None)
-        self._w77_first_request_time.pop(block_hash, None)
-        self._block_request_attempts.pop(block_hash, None)
-        self._connecting_hashes.discard(block_hash)
-        self._inv_fetched_blocks.discard(block_hash)
+        for _dict_attr in (
+            "requested_blocks",
+            "_block_request_peer",
+            "_h1_last_issue",
+            "_last_stalled_peer",
+            "_w77_first_request_time",
+            "_block_request_attempts",
+        ):
+            _d = getattr(self, _dict_attr, None)
+            if _d is not None:
+                _d.pop(block_hash, None)
+        for _set_attr in ("_connecting_hashes", "_inv_fetched_blocks"):
+            _s = getattr(self, _set_attr, None)
+            if _s is not None:
+                _s.discard(block_hash)
 
     def _reclaim_inflight_slot(self, block_hash: bytes) -> Peer | None:
         """Free *block_hash*'s in-flight slot.  Returns the previous holder.
@@ -2433,6 +2549,8 @@ class BlockSync:
             _peer_in_flight: int | None = None
             for inv_type, inv_hash in inv.inventory:
                 if inv_type == INV_TYPE_BLOCK:
+                    if self.is_block_failed(inv_hash):
+                        continue
                     if not self.db.has_block_hash(inv_hash):
                         has_new_blocks = True
                         _last_unknown_block = inv_hash
@@ -2492,6 +2610,7 @@ class BlockSync:
                             _peer_can_witness
                             and inv_hash not in self.requested_blocks
                             and inv_hash not in self._perm_rejected_blocks
+                            and not self.is_block_failed(inv_hash)
                             and len(self.requested_blocks) < self._max_blocks_in_flight
                             and _peer_in_flight < MAX_BLOCKS_IN_FLIGHT_PER_PEER
                             and len(self._inv_fetched_blocks) < INV_FETCH_MAX_IN_FLIGHT
@@ -2694,6 +2813,37 @@ class BlockSync:
             self._block_request_peer.pop(block_hash, None)
             self._h1_last_issue.pop(block_hash, None)
 
+            # Core AcceptBlock -> AcceptBlockHeader: refuse any block flagged
+            # BLOCK_FAILED_* ("duplicate-invalid") or whose parent is flagged
+            # ("bad-prevblk", marking the child failed) BEFORE fork-body or
+            # IBD buffering so redelivered bytes can never be re-admitted.
+            prev_hash = bytes(payload[4:36])
+            if self.is_block_failed(block_hash) or self.is_block_failed(prev_hash):
+                cached = self.is_block_failed(block_hash)
+                if not cached:
+                    self._mark_block_failed(block_hash, prev_hash)
+                if hasattr(self, "requested_blocks"):
+                    self._abandon_block_request(block_hash)
+                self._blk_perm_rejected_dropped = getattr(self, "_blk_perm_rejected_dropped", 0) + 1
+                logger.debug(
+                    f"Dropping failed block {block_hash.hex()[:16]}... "
+                    f"({'duplicate-invalid' if cached else 'bad-prevblk'}) "
+                    f"redelivered from {peer.host}:{peer.port}"
+                )
+                peer.adjust_score(-5)
+                return
+
+            if block_hash in getattr(self, "_perm_rejected_blocks", ()):
+                if hasattr(self, "requested_blocks"):
+                    self._abandon_block_request(block_hash)
+                self._blk_perm_rejected_dropped = getattr(self, "_blk_perm_rejected_dropped", 0) + 1
+                logger.debug(
+                    f"Dropping perm-rejected block {block_hash.hex()[:16]}... "
+                    f"redelivered from {peer.host}:{peer.port}"
+                )
+                peer.adjust_score(-5)
+                return
+
             # GAP2: competing-fork body delivery.  If this block's hash is a
             # header we admitted into the fork store (handle_headers GAP1), it
             # is a bridging body for a heavier side chain — NOT a tip-extension
@@ -2776,15 +2926,10 @@ class BlockSync:
                     )
                 return
 
-            # Permanently rejected on a prior validation pass?  Drop without
-            # re-buffering and dock the redelivering peer.  Without this guard,
-            # peer redeliveries of the same bad bytes spin the drain loop.
-            if block_hash in self._perm_rejected_blocks or block_hash in self._rpc_invalidated:
-                self._blk_perm_rejected_dropped += 1
-                logger.debug(
-                    f"Dropping perm-rejected block {block_hash.hex()[:16]}... "
-                    f"redelivered from {peer.host}:{peer.port}"
-                )
+            # Permanently rejected on a prior validation pass (already checked
+            # at entry above; kept as a belt-and-suspenders guard).
+            if block_hash in getattr(self, "_perm_rejected_blocks", ()) or self.is_block_failed(block_hash):
+                self._blk_perm_rejected_dropped = getattr(self, "_blk_perm_rejected_dropped", 0) + 1
                 peer.adjust_score(-5)
                 return
 
@@ -3320,14 +3465,29 @@ class BlockSync:
                 # Core AbortNode: nothing more is connected once a system
                 # fault has halted the node (gate 6).
                 break
-            next_hash, _ = self._validated_headers[0]
+            next_hash, next_hdr = self._validated_headers[0]
             # Core FindMostWorkChain / AcceptBlock: a block flagged
             # BLOCK_FAILED_* (by a validation verdict or by RPC
             # invalidateblock) is never connected, nor is anything built on
             # it.  Drop it and the rest of the queue (every later slot
             # descends from it) — no punishment: the bytes were not judged.
-            if self.is_block_failed(next_hash):
-                self._invalid_block_found(next_hash, "cached-invalid in drain", verdict=False)
+            next_hdr_prev = getattr(next_hdr, "prev_blockhash", None)
+            if self.is_block_failed(next_hash) or (
+                isinstance(next_hdr_prev, (bytes, bytearray))
+                and self.is_block_failed(bytes(next_hdr_prev))
+            ):
+                logger.warning(
+                    "Refusing to connect block %s...: marked failed (duplicate-invalid)",
+                    next_hash.hex()[:16],
+                )
+                self._invalid_block_found(
+                    next_hash,
+                    "duplicate-invalid",
+                    verdict=False,
+                    prev=bytes(next_hdr_prev)
+                    if isinstance(next_hdr_prev, (bytes, bytearray))
+                    else None,
+                )
                 break
             self._connecting_hashes.add(next_hash)
 
@@ -3831,6 +3991,48 @@ class BlockSync:
             # Clear peer-address tracking for successfully accepted block
             self._block_source_peer_addr.pop(next_hash, None)
             self._compact_origin_hashes.discard(next_hash)
+
+            # Post-validation connect gate: re-check BLOCK_FAILED_* right
+            # before mutating the chainstate (covers concurrent invalidateblock
+            # or verdicts that arrived across the async validation thread, and
+            # verifies the payload's own header hash + prev_blockhash).
+            blk_prev = getattr(block, "prev_blockhash", None)
+            payload_hash = (
+                hashlib.sha256(hashlib.sha256(raw_payload[:80]).digest()).digest()
+                if isinstance(raw_payload, (bytes, bytearray)) and len(raw_payload) >= 80
+                else None
+            )
+            if (
+                payload_hash is not None
+                and payload_hash != next_hash
+                and self.is_block_failed(payload_hash)
+            ):
+                logger.warning(
+                    "Dropping mismatched failed payload %s... staged for %s...",
+                    payload_hash.hex()[:16],
+                    next_hash.hex()[:16],
+                )
+                self._connecting_hashes.discard(next_hash)
+                break
+            if self.is_block_failed(next_hash) or (
+                isinstance(blk_prev, (bytes, bytearray))
+                and self.is_block_failed(bytes(blk_prev))
+            ):
+                logger.warning(
+                    "Refusing to connect block %s... at height %d: marked failed (duplicate-invalid)",
+                    next_hash.hex()[:16],
+                    new_height,
+                )
+                self._invalid_block_found(
+                    next_hash,
+                    "duplicate-invalid",
+                    verdict=False,
+                    prev=bytes(blk_prev)
+                    if isinstance(blk_prev, (bytes, bytearray))
+                    else None,
+                )
+                self._connecting_hashes.discard(next_hash)
+                break
 
             # Connect block
             t_con = time.perf_counter_ns()
@@ -6854,6 +7056,33 @@ class BlockSync:
             await self._maybe_send_fork_getheaders(peer, fork_tip_hash)
             return
         bridge_hashes, _ancestor_hash, _ancestor_h = chain
+        if bridge_hashes and self.is_block_failed(_ancestor_hash):
+            self._invalid_block_found(
+                bridge_hashes[0],
+                "bad-prevblk in fork request",
+                descendants=[
+                    (bridge_hashes[_j], bridge_hashes[_j - 1])
+                    for _j in range(1, len(bridge_hashes))
+                ],
+                verdict=False,
+                prev=_ancestor_hash,
+            )
+            self._discard_fork(fork_tip_hash)
+            return
+        for _idx, _bh in enumerate(bridge_hashes):
+            if self.is_block_failed(_bh):
+                self._invalid_block_found(
+                    _bh,
+                    "duplicate-invalid in fork request",
+                    descendants=[
+                        (bridge_hashes[_j], bridge_hashes[_j - 1])
+                        for _j in range(_idx + 1, len(bridge_hashes))
+                    ],
+                    verdict=False,
+                    prev=_ancestor_hash if _idx == 0 else bridge_hashes[_idx - 1],
+                )
+                self._discard_fork(fork_tip_hash)
+                return
 
         # Core CanServeWitnesses: bodies are only fetched from NODE_WITNESS
         # peers.  A pre-segwit peer may still announce the fork (headers
@@ -7021,6 +7250,33 @@ class BlockSync:
         bridge_hashes, ancestor_hash, ancestor_height = chain
         if not bridge_hashes:
             return None  # fork tip IS the ancestor (nothing to connect)
+        if self.is_block_failed(ancestor_hash):
+            self._invalid_block_found(
+                bridge_hashes[0],
+                "bad-prevblk",
+                descendants=[
+                    (bridge_hashes[_j], bridge_hashes[_j - 1])
+                    for _j in range(1, len(bridge_hashes))
+                ],
+                verdict=False,
+                prev=ancestor_hash,
+            )
+            self._discard_fork(fork_tip_hash)
+            return "bad-prevblk"
+        for _idx, _bh in enumerate(bridge_hashes):
+            if self.is_block_failed(_bh):
+                self._invalid_block_found(
+                    _bh,
+                    "duplicate-invalid",
+                    descendants=[
+                        (bridge_hashes[_j], bridge_hashes[_j - 1])
+                        for _j in range(_idx + 1, len(bridge_hashes))
+                    ],
+                    verdict=False,
+                    prev=ancestor_hash if _idx == 0 else bridge_hashes[_idx - 1],
+                )
+                self._discard_fork(fork_tip_hash)
+                return "duplicate-invalid"
 
         # All bridging bodies must be in hand before we touch the chainstate.
         bodies: dict[bytes, bytes] = {}
@@ -7364,7 +7620,16 @@ class BlockSync:
         if not _can_serve_witness_blocks(peer):
             # Core CanServeWitnesses: never a block getdata to a pre-segwit peer.
             return
-        frontier_hash = self._validated_headers[0][0]
+        frontier_hash, frontier_hdr = self._validated_headers[0]
+        frontier_prev = getattr(frontier_hdr, "prev_blockhash", None)
+        if self.is_block_failed(frontier_hash) or (
+            isinstance(frontier_prev, (bytes, bytearray))
+            and self.is_block_failed(bytes(frontier_prev))
+        ):
+            self._invalid_block_found(
+                frontier_hash, "duplicate-invalid in stall-guard", verdict=False
+            )
+            return
         if (
             frontier_hash in self._ibd_block_buffer
             or frontier_hash in self._connecting_hashes
@@ -7471,7 +7736,16 @@ class BlockSync:
         # chain (tip+1). It is the ONLY block the drain can advance on, so it
         # gets a dedicated priority re-request below (H1).
         frontier_hash: bytes | None = None
-        for i, (bh, _) in enumerate(self._validated_headers):
+        for i, (bh, hdr) in enumerate(self._validated_headers):
+            hdr_prev = getattr(hdr, "prev_blockhash", None)
+            if self.is_block_failed(bh) or (
+                isinstance(hdr_prev, (bytes, bytearray))
+                and self.is_block_failed(bytes(hdr_prev))
+            ):
+                self._invalid_block_found(
+                    bh, "duplicate-invalid in request", verdict=False
+                )
+                break
             if self.db.get_block_hash_by_height(current_height + 1 + i) == bh:
                 continue
             if frontier_hash is None:
@@ -7545,6 +7819,7 @@ class BlockSync:
         if (
             frontier_hash is not None
             and candidates
+            and not self.is_block_failed(frontier_hash)
             and frontier_hash not in self._ibd_block_buffer
             and frontier_hash not in self._connecting_hashes
         ):
@@ -7655,7 +7930,16 @@ class BlockSync:
         for i in range(start, len(self._validated_headers)):
             if head_budget <= 0 or not head_unvisited:
                 break
-            block_hash, _ = self._validated_headers[i]
+            block_hash, hdr = self._validated_headers[i]
+            hdr_prev = getattr(hdr, "prev_blockhash", None)
+            if self.is_block_failed(block_hash) or (
+                isinstance(hdr_prev, (bytes, bytearray))
+                and self.is_block_failed(bytes(hdr_prev))
+            ):
+                self._invalid_block_found(
+                    block_hash, "duplicate-invalid in request", verdict=False
+                )
+                break
             if block_hash not in head_set:
                 continue
             head_unvisited.discard(block_hash)
@@ -7695,7 +7979,16 @@ class BlockSync:
             for i in range(start, len(self._validated_headers)):
                 if tail_budget <= 0:
                     break
-                block_hash, _ = self._validated_headers[i]
+                block_hash, hdr = self._validated_headers[i]
+                hdr_prev = getattr(hdr, "prev_blockhash", None)
+                if self.is_block_failed(block_hash) or (
+                    isinstance(hdr_prev, (bytes, bytearray))
+                    and self.is_block_failed(bytes(hdr_prev))
+                ):
+                    self._invalid_block_found(
+                        block_hash, "duplicate-invalid in request", verdict=False
+                    )
+                    break
                 if (block_hash in self.requested_blocks
                         or block_hash in seen
                         or block_hash in self._ibd_block_buffer
@@ -8172,6 +8465,20 @@ class BlockSync:
 
         for block_hash, block in to_process:
             del self.orphan_blocks[block_hash]
+            blk_prev = getattr(block, "prev_blockhash", None)
+            if self.is_block_failed(block_hash) or (
+                isinstance(blk_prev, (bytes, bytearray))
+                and self.is_block_failed(bytes(blk_prev))
+            ):
+                if not self.is_block_failed(block_hash) and isinstance(
+                    blk_prev, (bytes, bytearray)
+                ):
+                    self._mark_block_failed(block_hash, bytes(blk_prev))
+                logger.warning(
+                    f"Refusing orphan block {block_hash.hex()[:16]}...: "
+                    f"marked failed (duplicate-invalid)"
+                )
+                continue
 
             valid, error = await asyncio.to_thread(
                 self.validator.validate_block, block,
@@ -9130,12 +9437,32 @@ class BlockSync:
         # rationale as `_first_unconnected_header_idx`.
         _, current_height = self.db.get_best_block()
         head_set: set[bytes] = set()
-        for i, (bh, _) in enumerate(self._validated_headers):
+        for i, (bh, hdr) in enumerate(self._validated_headers):
+            hdr_prev = getattr(hdr, "prev_blockhash", None)
+            if self.is_block_failed(bh) or (
+                isinstance(hdr_prev, (bytes, bytearray))
+                and self.is_block_failed(bytes(hdr_prev))
+            ):
+                self._invalid_block_found(
+                    bh, "duplicate-invalid in timeout", verdict=False
+                )
+                break
             if self.db.get_block_hash_by_height(current_height + 1 + i) == bh:
                 continue
             head_set.add(bh)
             if len(head_set) >= HEAD_OF_WINDOW:
                 break
+
+        # Abandon any stale in-flight request whose hash has since been marked
+        # failed or permanently rejected so timeout handling never re-requests it.
+        perm_rejected = getattr(self, "_perm_rejected_blocks", ())
+        failed_inflight = [
+            bh
+            for bh in list(self.requested_blocks)
+            if self.is_block_failed(bh) or bh in perm_rejected
+        ]
+        for bh in failed_inflight:
+            self._abandon_block_request(bh)
 
         # W95: snapshot per-peer in-flight counts before any reassignment
         # so the timeout scaling uses the true current load, not the
@@ -9435,6 +9762,20 @@ class BlockSync:
         removeForReorg over the whole pool.
         """
         logger.warning(f"Handling chain reorganization to new tip: {new_chain_tip.hex()[:16]}...")
+        new_tip_prev = getattr(new_block, "prev_blockhash", None)
+        if self.is_block_failed(new_chain_tip) or (
+            isinstance(new_tip_prev, (bytes, bytearray))
+            and self.is_block_failed(bytes(new_tip_prev))
+        ):
+            if not self.is_block_failed(new_chain_tip) and isinstance(
+                new_tip_prev, (bytes, bytearray)
+            ):
+                self._mark_block_failed(new_chain_tip, bytes(new_tip_prev))
+            logger.warning(
+                f"Refusing reorg to {new_chain_tip.hex()[:16]}...: "
+                f"marked failed (duplicate-invalid)"
+            )
+            return False
 
         # Clear signature cache on reorg to prevent stale entries from invalidated chain
         SIG_CACHE.clear()
@@ -9478,7 +9819,7 @@ class BlockSync:
                 if temp_hash is None:
                     break
                 # Use the block we received if it's the tip; otherwise get from db
-                if temp_hash == new_chain_tip and new_block.hash == new_chain_tip:
+                if temp_hash == new_chain_tip and getattr(new_block, "hash", new_chain_tip) == new_chain_tip:
                     block = new_block
                 else:
                     block = await asyncio.to_thread(self.db.get_block, temp_hash)
@@ -9528,6 +9869,67 @@ class BlockSync:
                 (h, b, ht) for h, b, ht in new_chain
                 if h != common_ancestor
             ]))
+
+            if self.is_block_failed(common_ancestor):
+                if blocks_to_connect:
+                    self._invalid_block_found(
+                        blocks_to_connect[0][0],
+                        "bad-prevblk in reorg",
+                        descendants=[
+                            (
+                                blocks_to_connect[_j][0],
+                                getattr(blocks_to_connect[_j][1], "prev_blockhash", None)
+                                if isinstance(
+                                    getattr(blocks_to_connect[_j][1], "prev_blockhash", None),
+                                    (bytes, bytearray),
+                                )
+                                else blocks_to_connect[_j - 1][0],
+                            )
+                            for _j in range(1, len(blocks_to_connect))
+                        ],
+                        verdict=False,
+                        prev=common_ancestor,
+                    )
+                logger.warning(
+                    f"Refusing reorg: common ancestor {common_ancestor.hex()[:16]}... "
+                    f"is marked failed (bad-prevblk)"
+                )
+                return False
+            for _idx_c, (_nh, _nb, _nht) in enumerate(blocks_to_connect):
+                _nb_prev = getattr(_nb, "prev_blockhash", None)
+                if self.is_block_failed(_nh) or (
+                    isinstance(_nb_prev, (bytes, bytearray))
+                    and self.is_block_failed(bytes(_nb_prev))
+                ):
+                    self._invalid_block_found(
+                        _nh,
+                        "duplicate-invalid in reorg",
+                        descendants=[
+                            (
+                                blocks_to_connect[_j][0],
+                                getattr(blocks_to_connect[_j][1], "prev_blockhash", None)
+                                if isinstance(
+                                    getattr(blocks_to_connect[_j][1], "prev_blockhash", None),
+                                    (bytes, bytearray),
+                                )
+                                else blocks_to_connect[_j - 1][0],
+                            )
+                            for _j in range(_idx_c + 1, len(blocks_to_connect))
+                        ],
+                        verdict=False,
+                        prev=bytes(_nb_prev)
+                        if isinstance(_nb_prev, (bytes, bytearray))
+                        else (
+                            common_ancestor
+                            if _idx_c == 0
+                            else blocks_to_connect[_idx_c - 1][0]
+                        ),
+                    )
+                    logger.warning(
+                        f"Refusing reorg: block {_nh.hex()[:16]}... "
+                        f"is marked failed (duplicate-invalid)"
+                    )
+                    return False
 
             logger.info(
                 f"Reorg: common ancestor at height {common_ancestor_height}, "
