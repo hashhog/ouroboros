@@ -504,6 +504,30 @@ def test_conf_file_metrics_port_loaded_and_cli_precedence(runner, tmp_path, monk
     )
 
 
+def test_conf_file_default_and_chain_sections_prune_and_metrics_port(tmp_path, monkeypatch):
+    """[DEFAULT]-only and chain-section ouroboros.conf entries must be read
+    (configparser.has_section('DEFAULT') is always False)."""
+    monkeypatch.delenv("OUROBOROS_PRUNE", raising=False)
+    monkeypatch.delenv("OUROBOROS_METRICS_PORT", raising=False)
+    monkeypatch.delenv("OUROBOROS_METRICSPORT", raising=False)
+
+    # [DEFAULT]-only config file (no [network]/[rpc] section)
+    conf_default = tmp_path / "default_only.conf"
+    conf_default.write_text("[DEFAULT]\nprune=550\nmetrics_port=0\n")
+    d_default = NodeConfig(config_path=str(conf_default), data_dir=str(tmp_path)).to_dict()
+    assert d_default["prune"] == 550
+    assert d_default["metrics_port"] == 0
+
+    # [DEFAULT] network=regtest selects [regtest] chain section
+    conf_chain = tmp_path / "chain_section.conf"
+    conf_chain.write_text(
+        "[DEFAULT]\nnetwork=regtest\n[regtest]\nprune=1000\nmetricsport=19335\n"
+    )
+    d_chain = NodeConfig(config_path=str(conf_chain), data_dir=str(tmp_path)).to_dict()
+    assert d_chain["prune"] == 1000
+    assert d_chain["metrics_port"] == 19335
+
+
 # ---------------------------------------------------------------------------
 # Prometheus HTTP listener behavior for metrics_port=0 vs custom port
 # ---------------------------------------------------------------------------

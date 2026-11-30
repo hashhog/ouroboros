@@ -350,7 +350,7 @@ class NodeConfig:
 
         network = self.defaults.get('network', 'mainnet')
         try:
-            if self.config.has_section('DEFAULT') and self.config.has_option('DEFAULT', 'network'):
+            if self.config.has_option('DEFAULT', 'network'):
                 network = self.config.get('DEFAULT', 'network')
         except (configparser.NoSectionError, configparser.NoOptionError):
             pass
@@ -360,7 +360,6 @@ class NodeConfig:
         for sec in ('network', 'rpc', 'p2p', 'logging'):
             if sec not in sections_to_try and self.config.has_section(sec):
                 sections_to_try.append(sec)
-        sections_to_try.append('DEFAULT')
 
         for sec in sections_to_try:
             try:
@@ -368,7 +367,22 @@ class NodeConfig:
                     return self.config.get(sec, key)
             except (configparser.NoSectionError, configparser.NoOptionError):
                 pass
+        try:
+            if self.config.has_option('DEFAULT', key):
+                return self.config.get('DEFAULT', key)
+        except (configparser.NoSectionError, configparser.NoOptionError):
+            pass
         return None
+
+    def _get_prune(self) -> int:
+        """Resolve ``prune`` as an int, falling back to default on non-int."""
+        raw = self._get_explicit('prune')
+        if raw is None:
+            return int(self.defaults['prune'])
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            return int(self.defaults['prune'])
 
     def _get_metrics_port(self) -> int:
         """Resolve ``metrics_port`` (or ``metricsport`` alias) as an int."""
@@ -467,7 +481,7 @@ class NodeConfig:
             'rest': self.getboolean('rest'),
             # Block pruning target in MiB (Core: -prune).  0 = disabled,
             # 1 = manual RPC pruning, >=550 = automatic target.
-            'prune': self._getint_or_default('prune'),
+            'prune': self._get_prune(),
             # Prometheus metrics HTTP listener port (0 = disabled, default 9332).
             'metrics_port': self._get_metrics_port(),
         }
