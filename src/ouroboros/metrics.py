@@ -58,11 +58,15 @@ RPC_DURATION: Optional["Histogram"] = None
 NODE_INFO: Optional["Info"] = None
 
 _initialised = False
+_server_started = False
 
 
 def init_metrics(port: int = 9332) -> bool:
     """
-    Create Prometheus metrics and start the HTTP exporter.
+    Create Prometheus metrics and optionally start the HTTP exporter.
+
+    Passing ``port=0`` disables the HTTP listener (no socket is bound) while
+    still registering metrics when ``prometheus_client`` is installed.
 
     Returns True if metrics are available, False if ``prometheus_client``
     is missing.
@@ -75,69 +79,73 @@ def init_metrics(port: int = 9332) -> bool:
     global BLOCKS_RECEIVED, TX_RECEIVED, PEER_DISCONNECTS
     global STALE_TIP_DETECTED, PEER_EVICTIONS
     global RPC_REQUESTS, RPC_DURATION, NODE_INFO
-    global _initialised
-
-    if _initialised:
-        return True
+    global _initialised, _server_started
 
     if not _HAS_PROMETHEUS:
         logger.info("prometheus_client not installed — metrics disabled")
         return False
 
-    BLOCK_HEIGHT = Gauge("ouroboros_block_height", "Current block height")
-    CHAIN_DIFFICULTY = Gauge("ouroboros_chain_difficulty", "Current chain difficulty")
-    PEERS_CONNECTED = Gauge("ouroboros_peers_connected", "Number of connected peers")
+    if not _initialised:
+        BLOCK_HEIGHT = Gauge("ouroboros_block_height", "Current block height")
+        CHAIN_DIFFICULTY = Gauge("ouroboros_chain_difficulty", "Current chain difficulty")
+        PEERS_CONNECTED = Gauge("ouroboros_peers_connected", "Number of connected peers")
 
-    MEMPOOL_SIZE = Gauge("ouroboros_mempool_size", "Mempool size in bytes")
-    MEMPOOL_TX_COUNT = Gauge("ouroboros_mempool_tx_count", "Mempool transaction count")
+        MEMPOOL_SIZE = Gauge("ouroboros_mempool_size", "Mempool size in bytes")
+        MEMPOOL_TX_COUNT = Gauge("ouroboros_mempool_tx_count", "Mempool transaction count")
 
-    # Standard bitcoin_* metrics for cross-node monitoring
-    BITCOIN_BLOCKS_TOTAL = Gauge("bitcoin_blocks_total", "Current block height")
-    BITCOIN_PEERS_CONNECTED = Gauge("bitcoin_peers_connected", "Number of connected peers")
-    BITCOIN_MEMPOOL_SIZE = Gauge("bitcoin_mempool_size", "Mempool transaction count")
+        # Standard bitcoin_* metrics for cross-node monitoring
+        BITCOIN_BLOCKS_TOTAL = Gauge("bitcoin_blocks_total", "Current block height")
+        BITCOIN_PEERS_CONNECTED = Gauge("bitcoin_peers_connected", "Number of connected peers")
+        BITCOIN_MEMPOOL_SIZE = Gauge("bitcoin_mempool_size", "Mempool transaction count")
 
-    # UTXO cache metrics
-    UTXO_CACHE_SIZE = Gauge("ouroboros_utxo_cache_size", "UTXO cache entry count")
-    UTXO_CACHE_MEMORY = Gauge(
-        "ouroboros_utxo_cache_memory_bytes", "UTXO cache memory usage in bytes"
-    )
-    UTXO_CACHE_DIRTY = Gauge(
-        "ouroboros_utxo_cache_dirty", "Number of dirty entries in UTXO cache"
-    )
-    UTXO_CACHE_HIT_RATE = Gauge(
-        "ouroboros_utxo_cache_hit_rate", "UTXO cache hit rate (0.0-1.0)"
-    )
-    UTXO_CACHE_FLUSHES = Counter(
-        "ouroboros_utxo_cache_flushes_total", "Total number of UTXO cache flushes"
-    )
+        # UTXO cache metrics
+        UTXO_CACHE_SIZE = Gauge("ouroboros_utxo_cache_size", "UTXO cache entry count")
+        UTXO_CACHE_MEMORY = Gauge(
+            "ouroboros_utxo_cache_memory_bytes", "UTXO cache memory usage in bytes"
+        )
+        UTXO_CACHE_DIRTY = Gauge(
+            "ouroboros_utxo_cache_dirty", "Number of dirty entries in UTXO cache"
+        )
+        UTXO_CACHE_HIT_RATE = Gauge(
+            "ouroboros_utxo_cache_hit_rate", "UTXO cache hit rate (0.0-1.0)"
+        )
+        UTXO_CACHE_FLUSHES = Counter(
+            "ouroboros_utxo_cache_flushes_total", "Total number of UTXO cache flushes"
+        )
 
-    BLOCKS_RECEIVED = Counter("ouroboros_blocks_received_total", "Blocks received")
-    TX_RECEIVED = Counter("ouroboros_tx_received_total", "Transactions received")
-    PEER_DISCONNECTS = Counter("ouroboros_peer_disconnects_total", "Peer disconnections")
+        BLOCKS_RECEIVED = Counter("ouroboros_blocks_received_total", "Blocks received")
+        TX_RECEIVED = Counter("ouroboros_tx_received_total", "Transactions received")
+        PEER_DISCONNECTS = Counter("ouroboros_peer_disconnects_total", "Peer disconnections")
 
-    STALE_TIP_DETECTED = Counter(
-        "ouroboros_stale_tip_detected_total", "Stale tip detection events"
-    )
-    PEER_EVICTIONS = Counter(
-        "ouroboros_peer_evictions_total", "Peer eviction events", ["reason"]
-    )
+        STALE_TIP_DETECTED = Counter(
+            "ouroboros_stale_tip_detected_total", "Stale tip detection events"
+        )
+        PEER_EVICTIONS = Counter(
+            "ouroboros_peer_evictions_total", "Peer eviction events", ["reason"]
+        )
 
-    RPC_REQUESTS = Counter(
-        "ouroboros_rpc_requests_total", "RPC requests", ["method"]
-    )
-    RPC_DURATION = Histogram(
-        "ouroboros_rpc_duration_seconds", "RPC request duration", ["method"]
-    )
+        RPC_REQUESTS = Counter(
+            "ouroboros_rpc_requests_total", "RPC requests", ["method"]
+        )
+        RPC_DURATION = Histogram(
+            "ouroboros_rpc_duration_seconds", "RPC request duration", ["method"]
+        )
 
-    NODE_INFO = Info("ouroboros_node", "Node information")
+        NODE_INFO = Info("ouroboros_node", "Node information")
+        _initialised = True
 
-    try:
-        start_http_server(port)
-        logger.info(f"Prometheus metrics server listening on :{port}")
-    except OSError as exc:
-        logger.warning(f"Could not start metrics server on :{port}: {exc}")
+    if port <= 0:
+        logger.info("Prometheus metrics HTTP listener disabled (metrics_port=%d)", port)
+        return True
 
-    _initialised = True
+    if not _server_started:
+        try:
+            start_http_server(port)
+            _server_started = True
+            logger.info(f"Prometheus metrics server listening on :{port}")
+        except OSError as exc:
+            logger.warning(f"Could not start metrics server on :{port}: {exc}")
+
     return True
 
 

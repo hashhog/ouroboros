@@ -580,6 +580,28 @@ def sync(ctx, reset, limit):
         "(Bitcoin Core -maxmempool). Default: 300."
     ),
 )
+@click.option(
+    "--prune",
+    "prune",
+    type=int,
+    default=None,
+    help=(
+        "Reduce storage requirements by enabling pruning (deleting) of old "
+        "blocks. 0 = disable pruning (default), 1 = allow manual pruning via "
+        "RPC (pruneblockchain), >=550 = automatically prune block and undo "
+        "data to stay below <n> MiB (Bitcoin Core -prune)."
+    ),
+)
+@click.option(
+    "--metrics-port",
+    "metrics_port",
+    type=int,
+    default=None,
+    help=(
+        "Port for the Prometheus metrics HTTP server (default: 9332). "
+        "Pass 0 to disable the Prometheus HTTP listener."
+    ),
+)
 @click.pass_context
 def start(
     ctx, rpc_port, p2p_port, listen, bind, externalip, discover, connect,
@@ -587,7 +609,7 @@ def start(
     peerbloomfilters, blockfilterindex, cfilter, coinstatsindex,
     txospenderindex, assumevalid, noassumevalid, daemon,
     pid_path, reindex, rpc_tls_cert, rpc_tls_key, par, fallbackfee,
-    maxmempool,
+    maxmempool, prune, metrics_port,
 ):
     """Start the Bitcoin node"""
     global _node, _cancelled, _pid_file
@@ -721,6 +743,18 @@ def start(
             if fallbackfee < 0:
                 raise click.BadParameter("--fallbackfee must be >= 0")
             config["fallbackfee"] = float(fallbackfee)
+        if prune is not None:
+            if prune < 0:
+                raise click.BadParameter("Prune cannot be configured with a negative value.")
+            if 1 < prune < 550:
+                raise click.BadParameter(
+                    "Prune configured below the minimum of 550 MiB. Please use a higher number."
+                )
+            config["prune"] = int(prune)
+        if metrics_port is not None:
+            if metrics_port < 0 or metrics_port > 65535:
+                raise click.BadParameter("--metrics-port must be between 0 and 65535")
+            config["metrics_port"] = int(metrics_port)
 
         # FIX-64: HTTPS/TLS termination flags.  Reject mismatched pairs at
         # the CLI layer so the operator sees a clean Click error rather than
