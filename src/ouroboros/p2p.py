@@ -2991,11 +2991,11 @@ class PeerManager:
             return 0
         now = time.monotonic()
         expired = [
-            (h, entry[0])  # (block_hash, announcing addr)
+            (h, entry[0], entry[1])  # (block_hash, announcing addr, CompactBlock)
             for h, entry in self._partial_cmpct_blocks.items()
             if now - entry[3] > PARTIAL_CMPCT_TTL
         ]
-        for h, _addr in expired:
+        for h, _addr, _cb in expired:
             self._partial_cmpct_blocks.pop(h, None)
         if not expired:
             return 0
@@ -3016,7 +3016,9 @@ class PeerManager:
             ]
             if ready:
                 target = ready[0]
-                for h, _addr in expired:
+                for h, _addr, _cb in expired:
+                    if self._is_cmpct_failed_in_sync(h, _cb):
+                        continue
                     try:
                         # MSG_WITNESS_BLOCK: a witness-stripped segwit block
                         # would fail validation and poison the hash.
@@ -3521,6 +3523,13 @@ class PeerManager:
                 logger.warning(f"Malformed cmpctblock from {addr}: {exc}")
                 return
 
+            if self._is_cmpct_failed_in_sync(cb.block_hash, cb):
+                logger.debug(
+                    f"Ignoring cmpctblock {cb.block_hash.hex()[:16]}... from {addr}: "
+                    f"block or parent is marked failed"
+                )
+                return
+
             # Bitcoin Core net_processing.cpp line 4576 depth gate:
             #   if (pindex->nHeight <= m_chainman.ActiveChain().Height() + 2)
             # Only process compact blocks that are within MAX_CMPCTBLOCK_DEPTH
@@ -3592,30 +3601,32 @@ class PeerManager:
                 ]
                 if len(peer_entries) >= MAX_CMPCT_IN_FLIGHT_PER_PEER:
                     oldest_hash = min(peer_entries, key=lambda x: x[1])[0]
-                    self._partial_cmpct_blocks.pop(oldest_hash, None)
+                    oldest_entry = self._partial_cmpct_blocks.pop(oldest_hash, None)
+                    oldest_cb = oldest_entry[1] if oldest_entry else None
                     logger.debug(
                         "Peer %s at compact-block in-flight cap (%d); evicted "
                         "oldest %s, falling back to full-block getdata",
                         addr, MAX_CMPCT_IN_FLIGHT_PER_PEER,
                         oldest_hash.hex()[:16],
                     )
-                    try:
-                        from ouroboros.p2p_messages import (
-                            MSG_WITNESS_BLOCK, GetDataMessage,
-                        )
-                        # MSG_WITNESS_BLOCK (0x40000002), never bare
-                        # INV_TYPE_BLOCK: a witness-stripped segwit block fails
-                        # the witness-commitment check and gets perm-rejected.
-                        getdata = GetDataMessage(
-                            inventory=[(MSG_WITNESS_BLOCK, oldest_hash)])
-                        self._note_block_requested(oldest_hash)
-                        await peer.send_message(
-                            getdata.to_network_message(self.network))
-                    except Exception as e:
-                        logger.debug(
-                            "getdata fallback for evicted cmpctblock failed: "
-                            "%s", e,
-                        )
+                    if not self._is_cmpct_failed_in_sync(oldest_hash, oldest_cb):
+                        try:
+                            from ouroboros.p2p_messages import (
+                                MSG_WITNESS_BLOCK, GetDataMessage,
+                            )
+                            # MSG_WITNESS_BLOCK (0x40000002), never bare
+                            # INV_TYPE_BLOCK: a witness-stripped segwit block fails
+                            # the witness-commitment check and gets perm-rejected.
+                            getdata = GetDataMessage(
+                                inventory=[(MSG_WITNESS_BLOCK, oldest_hash)])
+                            self._note_block_requested(oldest_hash)
+                            await peer.send_message(
+                                getdata.to_network_message(self.network))
+                        except Exception as e:
+                            logger.debug(
+                                "getdata fallback for evicted cmpctblock failed: "
+                                "%s", e,
+                            )
 
                 # Store partial state for the getblocktxn round-trip.
                 # Keyed by block_hash; on_blocktxn will merge + fire handler.
@@ -3685,13 +3696,14 @@ class PeerManager:
                     f"{bt.block_hash.hex()[:16]}...; falling back to getdata"
                 )
                 # Fall back: request the full block via getdata
-                try:
-                    from ouroboros.p2p_messages import MSG_WITNESS_BLOCK, GetDataMessage
-                    getdata = GetDataMessage(inventory=[(MSG_WITNESS_BLOCK, bt.block_hash)])
-                    self._note_block_requested(bt.block_hash)
-                    await peer.send_message(getdata.to_network_message(self.network))
-                except Exception as e:
-                    logger.warning(f"Failed to send getdata fallback: {e}")
+                if not self._is_cmpct_failed_in_sync(bt.block_hash, _cb):
+                    try:
+                        from ouroboros.p2p_messages import MSG_WITNESS_BLOCK, GetDataMessage
+                        getdata = GetDataMessage(inventory=[(MSG_WITNESS_BLOCK, bt.block_hash)])
+                        self._note_block_requested(bt.block_hash)
+                        await peer.send_message(getdata.to_network_message(self.network))
+                    except Exception as e:
+                        logger.warning(f"Failed to send getdata fallback: {e}")
                 return
 
             # Verify all slots are filled
@@ -3700,16 +3712,20 @@ class PeerManager:
                     f"blocktxn from {addr}: unfilled tx slots after merge for "
                     f"{bt.block_hash.hex()[:16]}...; falling back to getdata"
                 )
-                try:
-                    from ouroboros.p2p_messages import MSG_WITNESS_BLOCK, GetDataMessage
-                    getdata = GetDataMessage(inventory=[(MSG_WITNESS_BLOCK, bt.block_hash)])
-                    self._note_block_requested(bt.block_hash)
-                    await peer.send_message(getdata.to_network_message(self.network))
-                except Exception as e:
-                    logger.warning(f"Failed to send getdata fallback: {e}")
+                if not self._is_cmpct_failed_in_sync(bt.block_hash, _cb):
+                    try:
+                        from ouroboros.p2p_messages import MSG_WITNESS_BLOCK, GetDataMessage
+                        getdata = GetDataMessage(inventory=[(MSG_WITNESS_BLOCK, bt.block_hash)])
+                        self._note_block_requested(bt.block_hash)
+                        await peer.send_message(getdata.to_network_message(self.network))
+                    except Exception as e:
+                        logger.warning(f"Failed to send getdata fallback: {e}")
                 return
 
-            # All txs assembled — fire the registered block handler.
+            # All txs assembled — fire the registered block handler unless the
+            # block (or its parent) was marked failed in the meantime.
+            if self._is_cmpct_failed_in_sync(bt.block_hash, _cb):
+                return
             if self._on_compact_block:
                 self._on_compact_block(bt.block_hash, _cb.header, partial_txs)
 
@@ -5056,6 +5072,35 @@ class PeerManager:
                 self._remove_peer_from_bucket(addr)
                 asyncio.ensure_future(peer.disconnect())
         self.known_addrs.discard(ip)
+
+    def _is_block_failed_in_sync(self, block_hash: bytes) -> bool:
+        """True if BlockSync has marked *block_hash* BLOCK_FAILED_*."""
+        blk_sync = getattr(self, "block_sync", None)
+        fn = getattr(blk_sync, "is_block_failed", None)
+        if callable(fn):
+            try:
+                return bool(fn(block_hash))
+            except Exception:
+                return False
+        return False
+
+    def _is_cmpct_failed_in_sync(self, block_hash: bytes, cb=None) -> bool:
+        """True if *block_hash* or *cb*'s parent header hash is marked failed."""
+        if self._is_block_failed_in_sync(block_hash):
+            return True
+        hdr = getattr(cb, "header", None)
+        if isinstance(hdr, (bytes, bytearray)) and len(hdr) >= 36:
+            prev_hash = bytes(hdr[4:36])
+            if self._is_block_failed_in_sync(prev_hash):
+                blk_sync = getattr(self, "block_sync", None)
+                mark_fn = getattr(blk_sync, "_mark_block_failed", None)
+                if callable(mark_fn):
+                    try:
+                        mark_fn(block_hash, prev_hash)
+                    except Exception:
+                        pass
+                return True
+        return False
 
     def _note_block_requested(self, block_hash: bytes) -> None:
         """Tell BlockSync we sent a block getdata outside its download
