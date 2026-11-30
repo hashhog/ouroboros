@@ -355,10 +355,18 @@ class BitcoinNode:
                     logger.warning(f"Wallet startup reconcile failed: {e}")
             self._wallet_reconcile_task = asyncio.create_task(_bg_wallet_reconcile())
 
-            # Initialize block pruner (optional — enabled when prune=<MB> is set)
-            prune_target = self.config.get('prune')
-            if prune_target:
-                prune_mb = int(prune_target)
+            # Initialize block pruner (optional — enabled when prune=<MiB> is set;
+            # Core -prune semantics: 0=off, 1=manual RPC pruning, >=550=auto target)
+            prune_raw = self.config.get('prune', 0)
+            prune_mb = 0 if prune_raw in (None, '') else int(prune_raw)
+            if prune_mb < 0:
+                raise ValueError("Prune cannot be configured with a negative value.")
+            if 1 < prune_mb < BlockPruner.MIN_TARGET_MB:
+                raise ValueError(
+                    f"Prune configured below the minimum of {BlockPruner.MIN_TARGET_MB} MiB. "
+                    "Please use a higher number."
+                )
+            if prune_mb > 0:
                 keep = int(self.config.get('prune_keep_blocks', 288))
                 self.pruner = BlockPruner(
                     db=self.db,
@@ -366,10 +374,16 @@ class BitcoinNode:
                     keep_blocks=keep,
                     network=self.network,
                 )
-                logger.info(
-                    f"Block pruning enabled (target {prune_mb} MiB, "
-                    f"keep {self.pruner.keep_blocks} blocks)"
-                )
+                if self.pruner.manual:
+                    logger.info(
+                        f"Block pruning enabled (manual mode, "
+                        f"keep {self.pruner.keep_blocks} blocks)"
+                    )
+                else:
+                    logger.info(
+                        f"Block pruning enabled (target {prune_mb} MiB, "
+                        f"keep {self.pruner.keep_blocks} blocks)"
+                    )
 
             # Check if blockchain is synced
             self.synced = self._check_synced()
@@ -917,12 +931,21 @@ class BitcoinNode:
                 if self.block_sync:
                     self.block_sync.set_zmq_publisher(self.zmq_notifier)
 
-            # Prometheus metrics (best-effort; disabled if prometheus_client not installed)
-            metrics_port = int(self.config.get('metrics_port', 9332))
-            if init_metrics(port=metrics_port):
-                from ouroboros.metrics import NODE_INFO as _node_info
-                if _node_info is not None:
-                    _node_info.info({"version": "0.1.0", "network": self.network})
+            # Prometheus metrics (best-effort; disabled when metrics_port=0 or
+            # prometheus_client is not installed)
+            metrics_port_raw = self.config.get('metrics_port', 9332)
+            metrics_port = 9332 if metrics_port_raw in (None, '') else int(metrics_port_raw)
+            if metrics_port < 0 or metrics_port > 65535:
+                raise ValueError(
+                    f"metrics_port must be between 0 and 65535, got {metrics_port}"
+                )
+            if metrics_port > 0:
+                if init_metrics(port=metrics_port):
+                    from ouroboros.metrics import NODE_INFO as _node_info
+                    if _node_info is not None:
+                        _node_info.info({"version": "0.1.0", "network": self.network})
+            else:
+                logger.info("Prometheus metrics server disabled (metrics_port=0)")
 
             # Register message handlers
             self._register_handlers()
