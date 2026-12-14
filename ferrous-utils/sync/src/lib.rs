@@ -4152,10 +4152,15 @@ impl PyBlockchainDB {
     #[pyo3(signature = (block_bytes, height, network=None))]
     fn connect_block_from_bytes(
         &self,
+        py: Python<'_>,
         block_bytes: Vec<u8>,
         height: u32,
         network: Option<String>,
     ) -> PyResult<Vec<u8>> {
+        // Release the Python GIL for block deserialization, UTXO multi_get,
+        // and RocksDB WriteBatch commit so P2P message loops and RPC handlers
+        // are not frozen during tip-block connection.
+        py.detach(|| {
         use common::BitcoinDeserialize;
         use crate::storage::schema::{encode_outpoint, CHAINSTATE_CF, SPENT_CF};
 
@@ -4771,6 +4776,7 @@ impl PyBlockchainDB {
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!("{}", e)))?;
 
         Ok(block_hash.to_vec())
+        })
     }
 
     /// Atomically connect a contiguous range of blocks `[start_height, ...]`
@@ -5476,6 +5482,7 @@ impl PyBlockchainDB {
     /// Returns the number of blocks imported.
     fn import_blocks_from_file(
         &self,
+        py: Python<'_>,
         path: String,
         start_height: u32,
         progress_interval: Option<u32>,
@@ -5573,7 +5580,7 @@ impl PyBlockchainDB {
                     ))?;
             }
 
-            self.connect_block_from_bytes(block_data, frame_height, network.clone())?;
+            self.connect_block_from_bytes(py, block_data, frame_height, network.clone())?;
             imported += 1;
 
             if interval > 0 && imported % interval == 0 {

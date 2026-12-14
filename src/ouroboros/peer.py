@@ -2643,6 +2643,12 @@ class Peer:
 
         self.reader = None
         self.writer = None
+        # Release handler closures and v2 transport buffers so any stray
+        # reference to a disconnected Peer cannot pin closures or bytes.
+        # Leave finished _listen_task/_ping_task intact (callers inspect .done()).
+        self.message_handlers.clear()
+        self._v2_transport = None
+        self._v2_recv_buffer = b""
 
         # Event-driven per-peer cleanup hook.  Fires exactly once per Peer
         # instance after the socket is torn down.  PeerManager wires this
