@@ -2950,7 +2950,7 @@ class PeerManager:
         self._erlay_recon_started.pop(addr, None)
         self.cmpct_peers.discard(addr)
         if addr in self._hb_compact_peers:
-            self._hb_compact_peers.remove(addr)
+            self._hb_compact_peers = [a for a in self._hb_compact_peers if a != addr]
         self._package_peers.discard(addr)
         self._addr_relay_counts.pop(addr, None)
         self._addr_relay_day.pop(addr, None)
@@ -3551,19 +3551,19 @@ class PeerManager:
         """Promote up to MAX_HB_COMPACT_PEERS ready witness peers to BIP-152
         high-bandwidth compact-block relay (sendcmpct announce=True, version=2)
         once out of IBD.  Mirrors Core MaybeSetPeerAsAnnouncingHeaderAndIDs."""
-        if self._is_ibd_func is not None:
-            try:
-                if self._is_ibd_func():
-                    return 0
-            except Exception:
-                return 0
+        if self._in_initial_block_download():
+            return 0
 
-        # Prune disconnected or non-cmpct entries first.
+        # Prune disconnected/non-cmpct entries and deduplicate preserving order.
         live_hb: list[str] = []
+        seen_hb: set[str] = set()
         for a in self._hb_compact_peers:
+            if a in seen_hb:
+                continue
             p = self.get_peer_by_addr(a)
             if p is not None and p.is_connected() and a in self.cmpct_peers:
                 live_hb.append(a)
+                seen_hb.add(a)
         self._hb_compact_peers = live_hb
 
         if len(self._hb_compact_peers) >= MAX_HB_COMPACT_PEERS:
@@ -3572,10 +3572,9 @@ class PeerManager:
         # Prefer outbound full-relay peers, then inbound, ordered by best latency
         # and most recent block delivery.
         candidates: list[tuple[int, float, float, str, Peer]] = []
-        hb_set = set(self._hb_compact_peers)
         for is_inbound, pool in ((0, self.peers), (1, self.inbound_peers)):
             for a, p in list(pool.items()):
-                if a in hb_set or a not in self.cmpct_peers:
+                if a in seen_hb or a not in self.cmpct_peers:
                     continue
                 if not p.is_connected():
                     continue
@@ -3592,16 +3591,21 @@ class PeerManager:
         for _, _, _, a, p in candidates:
             if len(self._hb_compact_peers) >= MAX_HB_COMPACT_PEERS:
                 break
+            if a in self._hb_compact_peers:
+                continue
+            # Reserve slot BEFORE awaiting send_message so concurrent on_sendcmpct
+            # / maintain_connections coroutines cannot double-select the same peer.
+            self._hb_compact_peers.append(a)
             msg = SendCmpctMessage(announce=True, version=self.compact_block_version)
             try:
                 await p.send_message(msg.to_network_message(self.network))
-                self._hb_compact_peers.append(a)
                 promoted += 1
                 logger.info(
                     f"Promoted {a} to high-bandwidth compact-block peer "
                     f"({len(self._hb_compact_peers)}/{MAX_HB_COMPACT_PEERS})"
                 )
             except Exception as e:
+                self._hb_compact_peers = [x for x in self._hb_compact_peers if x != a]
                 logger.debug(f"Failed to promote HB compact peer {a}: {e}")
         return promoted
 

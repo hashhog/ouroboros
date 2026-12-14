@@ -417,6 +417,24 @@ async def test_high_bandwidth_compact_block_peers_promoted_post_ibd():
         f"Expected 3 HB compact-block peers post-IBD (Core parity), got {promoted}"
     )
 
+    # Concurrent promotion calls must not duplicate peers in _hb_compact_peers.
+    pm_conc = PeerManager(
+        network="mainnet", listen=False, dns_seed=False, is_ibd=lambda: False
+    )
+    conc_peers = [_ready_peer(f"192.0.2.{90 + i}") for i in range(4)]
+    for p in conc_peers:
+        async def _slow_send(msg, _p=p):
+            await asyncio.sleep(0)
+            _p._hb_sent.append(msg)
+        p._hb_sent = []
+        p.send_message = AsyncMock(side_effect=_slow_send)
+        addr = f"{p.host}:{p.port}"
+        pm_conc.peers[addr] = p
+        pm_conc._register_compact_handlers(p, addr)
+    await asyncio.gather(*(p.message_handlers["sendcmpct"](sc_msg) for p in conc_peers))
+    assert len(pm_conc._hb_compact_peers) == 3
+    assert len(set(pm_conc._hb_compact_peers)) == 3
+
 
 @pytest.mark.asyncio
 async def test_compact_block_enqueues_header_timestamps_and_drains(monkeypatch):
@@ -474,18 +492,24 @@ async def test_at_tip_slow_announcer_hedges_to_second_announcer(monkeypatch):
     bs._w95_block_mb_ema = 1.5  # mainnet-sized blocks => 128 s HEAD_TIMEOUT
     peer_a = _ready_peer("192.0.2.50")
     peer_b = _ready_peer("192.0.2.51")
+    peer_c = _ready_peer("192.0.2.52")
     peer_a.update_synced_headers(1)
     peer_b.update_synced_headers(1)
-    bs.peer_manager.get_all_ready_peers.return_value = [peer_a, peer_b]
+    peer_c.update_synced_headers(1)
+    bs.peer_manager.get_all_ready_peers.return_value = [peer_a, peer_b, peer_c]
 
     bs._validated_headers = [(BLOCK_ONE_HASH, _block_one_header())]
     bs.requested_blocks[BLOCK_ONE_HASH] = time.time() - 8.0  # > 5 s hedge, << 128 s HEAD_TIMEOUT
     bs._block_request_peer[BLOCK_ONE_HASH] = peer_a
 
     await bs._handle_timeouts()
+    await bs._handle_timeouts()  # Second 1 s tick must NOT fan out to peer_c
 
     assert BLOCK_ONE_HASH in _block_getdata_hashes(peer_b), (
         "at-tip slow announcer did not hedge tip+1 to second announcing peer"
+    )
+    assert _block_getdata_hashes(peer_c) == [], (
+        "at-tip hedge fanned out to a third peer on subsequent sync_loop tick"
     )
 
 

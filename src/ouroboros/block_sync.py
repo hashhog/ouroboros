@@ -4379,17 +4379,10 @@ class BlockSync:
                         f"height {new_height}: {e}"
                     )
 
-            # Wake the wait-family RPCs on this tip advance (Core
-            # KernelNotifications blockTip / WaitTipChanged) BEFORE mempool
-            # cleanup so RPC waiters never block behind mempool._lock.
-            if self._tip_notifier is not None:
-                try:
-                    self._tip_notifier.notify()
-                except Exception:
-                    pass
-
             # Remove confirmed txs from mempool off the event loop so
-            # acquiring mempool._lock never stalls P2P/RPC dispatch.
+            # acquiring mempool._lock never stalls P2P/RPC dispatch, while
+            # running BEFORE _tip_notifier.notify() to preserve Core's
+            # ConnectTip -> removeForBlock -> NotifyBlockTip consistency order.
             if self.mempool is not None:
                 await asyncio.to_thread(self.mempool.remove_block_transactions, block)
 
@@ -4408,6 +4401,15 @@ class BlockSync:
 
             if self._zmq_publisher:
                 self._zmq_publisher.notify_block(block)
+
+            # Wake the wait-family RPCs on this tip advance (Core
+            # KernelNotifications blockTip / WaitTipChanged).  Best-effort: a
+            # notifier fault must never stall IBD.
+            if self._tip_notifier is not None:
+                try:
+                    self._tip_notifier.notify()
+                except Exception:
+                    pass
 
             # Block relay: announce the new tip to peers (cmpctblock / headers
             # / inv per peer preference). Core: UpdatedBlockTip ->
@@ -7019,19 +7021,18 @@ class BlockSync:
                 # Kick off block downloads for the next window.
                 await self._request_next_blocks()
 
-                # If the frontier block body is ALREADY buffered (e.g., inv
-                # direct-fetch or compact block beat headers), drain it now
-                # instead of waiting up to IDLE_SYNC_LOOP_SLEEP in sync_loop.
-                if self._validated_headers and self._validated_headers[0][0] in self._ibd_block_buffer:
-                    await self._drain_block_buffer()
-
                 # Ask for more headers when:
                 #   (a) full batch (2000 headers) — more likely available, OR
                 #   (b) presync state machine flagged request_more — signals
                 #       a PRESYNC→REDOWNLOAD transition that requires a
                 #       continuation even on a sub-2000 batch.
                 # Core: ProcessNextHeaders request_more logic — headerssync.cpp:84-89.
-                if len(headers_msg.headers) >= MAX_HEADERS_RESULTS or _presync_request_more:
+                # Sent BEFORE draining so a drain that empties _validated_headers
+                # cannot drop the continuation locator.
+                if (
+                    self._validated_headers
+                    and (len(headers_msg.headers) >= MAX_HEADERS_RESULTS or _presync_request_more)
+                ):
                     # Send continuation to the SAME peer (which is the sync
                     # peer).  This ensures sequential header batches from one
                     # peer, avoiding out-of-order interleaving.
@@ -7049,6 +7050,12 @@ class BlockSync:
                         logger.info(f"Requesting more headers after {last_hash.hex()[:16]}... from {target.host}")
                     except Exception as e:
                         logger.error(f"Failed to request continuation headers: {e}")
+
+                # If the frontier block body is ALREADY buffered (e.g., inv
+                # direct-fetch or compact block beat headers), drain it now
+                # instead of waiting up to IDLE_SYNC_LOOP_SLEEP in sync_loop.
+                if self._validated_headers and self._validated_headers[0][0] in self._ibd_block_buffer:
+                    await self._drain_block_buffer()
             elif self._validated_headers:
                 # Duplicate re-send of a gap we already queued (the live
                 # 1171-header loop): Core still calls FindNextBlocksToDownload
@@ -9727,40 +9734,48 @@ class BlockSync:
                 ):
                     current_peer = self._block_request_peer.get(frontier_hash)
                     already_hedged = self._tip_hedged_peers.get(frontier_hash, set())
-                    hedge_candidates = [
-                        p for p in self.peer_manager.get_all_ready_peers()
-                        if isinstance(p, Peer)
-                        and p.is_connected()
-                        and p is not current_peer
-                        and p not in already_hedged
-                        and _can_serve_block_at(p, frontier_height)
-                        and getattr(p, "synced_headers", -1) >= frontier_height
-                    ]
-                    if hedge_candidates:
-                        hedge_candidates.sort(key=lambda p: -getattr(p, "score", 100))
-                        hedge_peer = hedge_candidates[0]
-                        network = getattr(self.peer_manager, "network", "mainnet")
-                        try:
-                            getdata = GetDataMessage(
-                                inventory=[(MSG_WITNESS_BLOCK, frontier_hash)]
-                            )
-                            await hedge_peer.send_message(
-                                getdata.to_network_message(network)
-                            )
-                            self._tip_hedged_peers.setdefault(frontier_hash, set()).add(hedge_peer)
-                            logger.info(
-                                "At-tip hedge: requested tip+1 %s from second "
-                                "announcer %s:%s after %.1fs on primary",
-                                frontier_hash.hex()[:12],
-                                hedge_peer.host,
-                                hedge_peer.port,
-                                now - req_ts,
-                            )
-                        except Exception as e:
-                            logger.debug(
-                                "At-tip hedge send to %s:%s failed: %s",
-                                hedge_peer.host, hedge_peer.port, e,
-                            )
+                    # At most ONE hedged getdata per frontier hash so the 1 s
+                    # sync_loop tick never fans out across every connected peer.
+                    if not already_hedged:
+                        hedge_candidates = [
+                            p for p in self.peer_manager.get_all_ready_peers()
+                            if isinstance(p, Peer)
+                            and p.is_connected()
+                            and p is not current_peer
+                            and _can_serve_block_at(p, frontier_height)
+                            and getattr(p, "synced_headers", -1) >= frontier_height
+                        ]
+                        if hedge_candidates:
+                            hedge_candidates.sort(key=lambda p: -getattr(p, "score", 100))
+                            hedge_peer = hedge_candidates[0]
+                            network = getattr(self.peer_manager, "network", "mainnet")
+                            # Reserve before awaiting send_message to prevent
+                            # concurrent ticks from issuing duplicate hedges.
+                            hedged_set = self._tip_hedged_peers.setdefault(frontier_hash, set())
+                            hedged_set.add(hedge_peer)
+                            try:
+                                getdata = GetDataMessage(
+                                    inventory=[(MSG_WITNESS_BLOCK, frontier_hash)]
+                                )
+                                await hedge_peer.send_message(
+                                    getdata.to_network_message(network)
+                                )
+                                logger.info(
+                                    "At-tip hedge: requested tip+1 %s from second "
+                                    "announcer %s:%s after %.1fs on primary",
+                                    frontier_hash.hex()[:12],
+                                    hedge_peer.host,
+                                    hedge_peer.port,
+                                    now - req_ts,
+                                )
+                            except Exception as e:
+                                hedged_set.discard(hedge_peer)
+                                if not hedged_set:
+                                    self._tip_hedged_peers.pop(frontier_hash, None)
+                                logger.debug(
+                                    "At-tip hedge send to %s:%s failed: %s",
+                                    hedge_peer.host, hedge_peer.port, e,
+                                )
             return
 
         # Inv-shortcut fetches (handle_inv) of a hash that still has no
