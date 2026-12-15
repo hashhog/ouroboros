@@ -6351,20 +6351,27 @@ class Mempool:
         """
         from ouroboros.compact_blocks import short_txid
 
-        # Build short_id -> tx via the wtxid index (no per-call wtxid hash).
+        # Snapshot (wtxid, tx) pairs under self._lock so compact-block
+        # reconstruction can run off the event loop (asyncio.to_thread) without
+        # racing concurrent ATMP mutations on wtxid_to_txid / transactions.
+        with self._lock:
+            snapshot = [
+                (wtxid, entry.tx)
+                for wtxid, txid in self.wtxid_to_txid.items()
+                if (entry := self.transactions.get(txid)) is not None
+            ]
+
+        # Build short_id -> tx via the wtxid snapshot (no per-call wtxid hash).
         wtxid_to_tx: dict[int, Transaction] = {}
         collisions: set[int] = set()
 
-        for wtxid, txid in self.wtxid_to_txid.items():
-            entry = self.transactions.get(txid)
-            if entry is None:
-                continue
+        for wtxid, tx in snapshot:
             sid = short_txid(siphash_key, wtxid)
             if sid in wtxid_to_tx:
                 # Collision - mark both as unavailable
                 collisions.add(sid)
             else:
-                wtxid_to_tx[sid] = entry.tx
+                wtxid_to_tx[sid] = tx
 
         # Remove collisions (like Bitcoin Core's duplicate detection)
         for sid in collisions:

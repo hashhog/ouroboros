@@ -373,6 +373,22 @@ const PRUNE_STEP_BUDGET: std::time::Duration = std::time::Duration::from_secs(60
 /// (bounded memory, no per-entry eviction needed — the next reads repopulate).
 const UTXO_READ_CACHE_MAX_ENTRIES: usize = 4_000_000;
 
+/// Capacity threshold above which `clear_utxo_read_cache()` shrinks the
+/// HashMap bucket table so peak read bursts do not permanently pin heap.
+const UTXO_READ_CACHE_SHRINK_THRESHOLD: usize = 65_536;
+
+/// Aggregate memtable budget across all column families, in MiB.
+/// Without `db_write_buffer_size`, RocksDB caps memtables only per-CF
+/// (10 CFs x 64-128 MiB x 2-3 = >1 GiB slowly filling across low-write CFs).
+const DB_WRITE_BUFFER_MB_DEFAULT: usize = 256;
+
+/// Default open-file cap for RocksDB's TableCache.  Kept at 16384 (bumped from
+/// 512) to avoid SST mmap churn during heavy IBD: each open file consumes ~1 FD
+/// (safe under `ulimit -n 524288`), and smaller caps evict and re-mmap across
+/// 18k+ chainstate SSTs, producing page-cache D-state hangs even when index and
+/// filter blocks are cached.  Overridable via `OUROBOROS_MAX_OPEN_FILES`.
+const MAX_OPEN_FILES_DEFAULT: i32 = 16384;
+
 /// Decode the META_CF best-block pair. Shared by the live read and the
 /// snapshot read so a torn `(hash, height)` is rejected the same way on
 /// both paths.
@@ -473,16 +489,16 @@ impl BlockchainDB {
         opts.set_write_buffer_size(128 * 1024 * 1024); // 128MB (up from 64MB)
         opts.set_max_write_buffer_number(3);
         opts.set_min_write_buffer_number_to_merge(2);
+        opts.set_db_write_buffer_size(db_write_buffer_bytes());
         opts.set_target_file_size_base(128 * 1024 * 1024); // 128MB
         opts.set_max_bytes_for_level_base(512 * 1024 * 1024); // 512MB
-        // Bumped 512 → 16384 to reduce SST mmap churn during IBD.  Each
-        // open file consumes ~1 FD; 16k is safe under maxbox's
-        // ulimit -n 524288.  At 512 the 18k+ chainstate SSTs were being
-        // constantly evicted and re-mmaped, producing page-cache D-state
-        // hangs in heavy IBD.
-        opts.set_max_open_files(16384);
+        // Bumped 512 → 16384 (MAX_OPEN_FILES_DEFAULT) to reduce SST mmap churn
+        // during IBD.  Each open file consumes ~1 FD; 16k is safe under maxbox's
+        // ulimit -n 524288.  Below 16384 the 18k+ chainstate SSTs were being
+        // evicted and re-mmaped, producing page-cache D-state hangs in heavy IBD.
+        // Overridable via OUROBOROS_MAX_OPEN_FILES.
+        opts.set_max_open_files(max_open_files());
         opts.increase_parallelism(num_cpus::get() as i32);
-        opts.optimize_for_point_lookup(1024); // 1GB block cache (up from 10MB)
 
         // Create column family descriptors with optimized options
         // Per-CF options, built individually. Do NOT hoist this back to one
@@ -1825,6 +1841,9 @@ impl BlockchainDB {
     pub fn clear_utxo_read_cache(&self) {
         let mut map = self.utxo_read_cache.lock().unwrap();
         map.clear();
+        if map.capacity() > UTXO_READ_CACHE_SHRINK_THRESHOLD {
+            map.shrink_to(UTXO_READ_CACHE_SHRINK_THRESHOLD);
+        }
         // Bump under the lock so no populate can interleave with the clear.
         self.cache_generation.fetch_add(1, Ordering::SeqCst);
     }
@@ -4757,6 +4776,24 @@ fn chainstate_cache_bytes() -> usize {
         * 1024
 }
 
+fn db_write_buffer_bytes() -> usize {
+    std::env::var("OUROBOROS_DB_WRITE_BUFFER_MB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|mb| *mb > 0)
+        .unwrap_or(DB_WRITE_BUFFER_MB_DEFAULT)
+        * 1024
+        * 1024
+}
+
+fn max_open_files() -> i32 {
+    std::env::var("OUROBOROS_MAX_OPEN_FILES")
+        .ok()
+        .and_then(|v| v.parse::<i32>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(MAX_OPEN_FILES_DEFAULT)
+}
+
 /// Create optimized column family options.
 ///
 /// CACHE ISOLATION (2026-07-30). The previous version built ONE `Options` and
@@ -4818,8 +4855,16 @@ fn create_cf_options(cf_name: &str) -> Options {
         bbt.set_bloom_filter(10.0, false);
         bbt.set_data_block_index_type(DataBlockIndexType::BinaryAndHash);
         bbt.set_data_block_hash_ratio(0.75);
+        // Account cold-CF index and bloom filter blocks inside the shared
+        // cold_cache() rather than pinning them unboundedly in RocksDB's
+        // TableCache up to max_open_files (primary steady-state RSS climb).
+        bbt.set_cache_index_and_filter_blocks(true);
         opts.set_block_based_table_factory(&bbt);
         opts.set_memtable_whole_key_filtering(true);
+        // Keep cold-CF memtables modest so low-write CFs flush promptly
+        // instead of slowly accumulating 64-128 MiB each over days.
+        opts.set_write_buffer_size(32 * 1024 * 1024);
+        opts.set_max_write_buffer_number(2);
     }
 
     opts
@@ -4924,5 +4969,200 @@ mod prune_tests {
         assert_eq!(db.prune_to_height(2600, 2600, 288).unwrap(), (2000, Some(1999), true));
         assert_eq!(db.prune_to_height(2600, 2600, 288).unwrap(), (312, Some(2311), false));
         assert_eq!(db.get_prune_height().unwrap(), 2600 - 288);
+    }
+}
+
+#[cfg(test)]
+mod rss_bounds_tests {
+    //! DONE 1b RSS-bound regression tests:
+    //!  1. Cold CFs must cache index & bloom filter blocks in cold_cache() rather
+    //!     than pinning them in RocksDB's uncapped TableCache.
+    //!  2. clear_utxo_read_cache() must shrink oversized bucket capacity after
+    //!     peak read bursts instead of retaining peak allocation forever.
+    //!  3. RocksDB max_open_files must default to 16384 (preventing IBD SST mmap
+    //!     churn / page-cache D-state hangs) while honoring OUROBOROS_MAX_OPEN_FILES.
+    use super::*;
+    use tempdir::TempDir;
+
+    fn read_latest_rocksdb_options(db_dir: &std::path::Path) -> String {
+        let mut opt_files: Vec<std::path::PathBuf> = std::fs::read_dir(db_dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.starts_with("OPTIONS-"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        opt_files.sort();
+        let latest = opt_files
+            .last()
+            .expect("RocksDB open must write an OPTIONS-* file");
+        std::fs::read_to_string(latest).unwrap()
+    }
+
+    #[test]
+    fn cold_cf_index_and_filter_accounted_in_block_cache() {
+        let dir = TempDir::new("cold_cf_cache_test").unwrap();
+        let db = BlockchainDB::open(dir.path().to_str().unwrap()).unwrap();
+        let cf = db.raw_db().cf_handle(BLOCKS_CF).unwrap();
+
+        // Write enough entries to produce a non-trivial SST whose index +
+        // 10-bit bloom filter exceed 20 KiB.
+        let payload = vec![0xABu8; 512];
+        for i in 0u32..5_000 {
+            let mut key = [0u8; 32];
+            key[0..4].copy_from_slice(&i.to_le_bytes());
+            db.raw_db().put_cf(cf, key, &payload).unwrap();
+        }
+        db.raw_db().flush_cf(cf).unwrap();
+
+        // Point read to open the flushed SST and load its TableReader.
+        let mut probe = [0u8; 32];
+        probe[0..4].copy_from_slice(&42u32.to_le_bytes());
+        assert!(db.raw_db().get_cf(cf, probe).unwrap().is_some());
+
+        // When cache_index_and_filter_blocks(true) is set, index & bloom blocks
+        // live inside the bounded cold_cache() instead of TableCache heap, so
+        // rocksdb.estimate-table-readers-mem holds only fixed ~2 KiB TableReader
+        // metadata instead of the ~25+ KiB index+filter.
+        let table_mem = db
+            .raw_db()
+            .property_int_value_cf(cf, "rocksdb.estimate-table-readers-mem")
+            .unwrap()
+            .unwrap_or(0);
+        assert!(
+            table_mem < 8_192,
+            "cold CF pinned {} bytes of index/filter outside cold_cache() (expected < 8192)",
+            table_mem
+        );
+    }
+
+    #[test]
+    fn utxo_read_cache_shrinks_after_peak_burst() {
+        let dir = TempDir::new("utxo_cache_shrink_test").unwrap();
+        let db = BlockchainDB::open(dir.path().to_str().unwrap()).unwrap();
+
+        let peak_cap = {
+            let mut map = db.utxo_read_cache.lock().unwrap();
+            for i in 0u32..150_000 {
+                let mut key = [0u8; 36];
+                key[0..4].copy_from_slice(&i.to_le_bytes());
+                map.insert(key, None);
+            }
+            map.capacity()
+        };
+        assert!(peak_cap >= 150_000);
+
+        db.clear_utxo_read_cache();
+
+        let post_cap = db.utxo_read_cache.lock().unwrap().capacity();
+        assert!(
+            post_cap < peak_cap,
+            "utxo_read_cache retained peak capacity {} after clear (post={})",
+            peak_cap,
+            post_cap
+        );
+    }
+
+    #[test]
+    fn max_open_files_defaults_to_16384_with_env_override() {
+        match std::env::var("OUROBOROS_TEST_OPEN_FILES_CHILD").ok().as_deref() {
+            Some("default") => {
+                let dir = TempDir::new("open_files_default_child").unwrap();
+                let db = BlockchainDB::open(dir.path().to_str().unwrap()).unwrap();
+                drop(db);
+                let opts_text = read_latest_rocksdb_options(dir.path());
+                let max_line = opts_text
+                    .lines()
+                    .find(|l| l.trim().starts_with("max_open_files="))
+                    .unwrap_or("<missing max_open_files>");
+                assert_eq!(
+                    max_line.trim(),
+                    "max_open_files=16384",
+                    "default max_open_files must stay 16384 to avoid IBD SST mmap churn"
+                );
+                let wbuf_line = opts_text
+                    .lines()
+                    .find(|l| l.trim().starts_with("db_write_buffer_size="))
+                    .unwrap_or("<missing db_write_buffer_size>");
+                assert_eq!(
+                    wbuf_line.trim(),
+                    "db_write_buffer_size=268435456",
+                    "default db_write_buffer_size must be 256 MiB"
+                );
+                return;
+            }
+            Some("override") => {
+                let dir = TempDir::new("open_files_override_child").unwrap();
+                let db = BlockchainDB::open(dir.path().to_str().unwrap()).unwrap();
+                drop(db);
+                let opts_text = read_latest_rocksdb_options(dir.path());
+                let max_line = opts_text
+                    .lines()
+                    .find(|l| l.trim().starts_with("max_open_files="))
+                    .unwrap_or("<missing max_open_files>");
+                assert_eq!(
+                    max_line.trim(),
+                    "max_open_files=2048",
+                    "OUROBOROS_MAX_OPEN_FILES override must set max_open_files"
+                );
+                return;
+            }
+            _ => {}
+        }
+
+        let exe = std::env::current_exe().unwrap();
+        let test_name =
+            "storage::db::rss_bounds_tests::max_open_files_defaults_to_16384_with_env_override";
+
+        // Raise soft RLIMIT_NOFILE in the child shell (default soft limit in
+        // bwrap/CI shells is 1024 with hard >= 65536, which causes RocksDB
+        // SanitizeOptions to clamp max_open_files to 1024 and would mask
+        // 4096 vs 16384).
+        let run_child = |mode: &str, override_val: Option<&str>| {
+            let mut cmd = if cfg!(unix) {
+                let mut c = std::process::Command::new("sh");
+                c.args([
+                    "-c",
+                    "ulimit -Sn 65536 2>/dev/null || ulimit -Sn \"$(ulimit -Hn)\" 2>/dev/null || true; exec \"$1\" --exact \"$2\" --nocapture",
+                    "sh",
+                ]);
+                c.arg(&exe).arg(test_name);
+                c
+            } else {
+                let mut c = std::process::Command::new(&exe);
+                c.args(["--exact", test_name, "--nocapture"]);
+                c
+            };
+            cmd.env_remove("OUROBOROS_DB_WRITE_BUFFER_MB")
+                .env("OUROBOROS_TEST_OPEN_FILES_CHILD", mode);
+            match override_val {
+                Some(v) => {
+                    cmd.env("OUROBOROS_MAX_OPEN_FILES", v);
+                }
+                None => {
+                    cmd.env_remove("OUROBOROS_MAX_OPEN_FILES");
+                }
+            }
+            cmd.output().unwrap()
+        };
+
+        let default_out = run_child("default", None);
+        assert!(
+            default_out.status.success(),
+            "default max_open_files check failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&default_out.stdout),
+            String::from_utf8_lossy(&default_out.stderr)
+        );
+
+        let override_out = run_child("override", Some("2048"));
+        assert!(
+            override_out.status.success(),
+            "OUROBOROS_MAX_OPEN_FILES=2048 override check failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&override_out.stdout),
+            String::from_utf8_lossy(&override_out.stderr)
+        );
     }
 }

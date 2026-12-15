@@ -176,6 +176,13 @@ MIN_LIVE_BLOCK_THROUGHPUT = 32 * 1024  # bytes/s
 MAX_BLOCK_SERIALIZED_SIZE = 4_000_000
 HEAD_TIMEOUT_MIN = 2.0
 HEAD_TIMEOUT_MAX_WEIGHT = 128.0  # seconds; 4 MiB @ 32 KiB/s
+# At-tip hedge delay (seconds): when synced at tip and a second peer has ALSO
+# announced tip+1, hedge tip+1 to that second announcer after this many seconds
+# so a single slow/congested announcer cannot cause a 30-128 s tail stall.
+TIP_HEDGE_DELAY = 5.0
+# Idle tip sync_loop wake interval (seconds), reduced from 10 s and wakeable
+# immediately via _sync_wakeup so missed/async events never stall 10 s.
+IDLE_SYNC_LOOP_SLEEP = 2.0
 
 # Hard cap on the ``_w77_first_request_time`` telemetry map.  It is
 # diagnostic-only (request->connect latency rollup) and must NEVER be
@@ -700,6 +707,15 @@ class BlockSync:
         # next getdata for that hash prefers a different peer (Core
         # BLOCK_STALLING_TIMEOUT then FindNextBlocksToDownload on others).
         self._last_stalled_peer: dict[bytes, Peer] = {}
+        # Peers already sent a hedged at-tip getdata for a given frontier hash.
+        self._tip_hedged_peers: dict[bytes, set[Peer]] = {}
+        # Wakeup event for sync_loop so header/block/disconnect events wake it
+        # immediately instead of waiting out the idle sleep.
+        self._sync_wakeup: asyncio.Event | None = None
+        # Re-drain latch: set when _drain_block_buffer() is called while
+        # _drain_lock is held so the active drain runs one more pass before
+        # exiting instead of stranding a newly arrived block until sync_loop.
+        self._drain_pending: bool = False
 
         # H1 throttle, SEPARATE from requested_blocks.  Pre-fix H1 wrote
         # requested_blocks[frontier]=now on every 5s re-issue, so the
@@ -1878,6 +1894,7 @@ class BlockSync:
             "_block_request_peer",
             "_h1_last_issue",
             "_last_stalled_peer",
+            "_tip_hedged_peers",
             "_w77_first_request_time",
             "_block_request_attempts",
         ):
@@ -2211,10 +2228,39 @@ class BlockSync:
             # / empty-holder leak: HEAD pass skips it until HEAD_TIMEOUT.
             self.requested_blocks.pop(bh, None)
             self._h1_last_issue.pop(bh, None)
-            # Drop the source-addr breadcrumb too so the next delivery
-            # of the same block from a different peer is not credited
-            # to the disconnected one.
+            # Drop the source-addr breadcrumb and attempt/hedge bookkeeping
+            # too so stale hashes and Peer refs cannot accumulate.
             self._block_source_peer_addr.pop(bh, None)
+            self._block_request_attempts.pop(bh, None)
+            self._tip_hedged_peers.pop(bh, None)
+
+        # Scrub any Peer references to the disconnected peer from
+        # _last_stalled_peer and _tip_hedged_peers so the Peer object (and
+        # its transport/handler state) can be GC'd promptly.
+        stalled_to_drop = [
+            bh for bh, p in list(self._last_stalled_peer.items())
+            if p is not None
+            and f"{getattr(p, 'host', '?')}:{getattr(p, 'port', '?')}" == addr
+        ]
+        for bh in stalled_to_drop:
+            self._last_stalled_peer.pop(bh, None)
+
+        for bh in list(self._tip_hedged_peers):
+            hedged = self._tip_hedged_peers[bh]
+            stale_p = [
+                p for p in hedged
+                if f"{getattr(p, 'host', '?')}:{getattr(p, 'port', '?')}" == addr
+            ]
+            for p in stale_p:
+                hedged.discard(p)
+            if not hedged:
+                self._tip_hedged_peers.pop(bh, None)
+
+        if self._header_sync_peer is not None and (
+            f"{getattr(self._header_sync_peer, 'host', '?')}:"
+            f"{getattr(self._header_sync_peer, 'port', '?')}" == addr
+        ):
+            self._header_sync_peer = None
 
         # ``_presync_states`` is keyed by (host, port) tuple.  Split and pop.
         if ":" in addr:
@@ -2225,6 +2271,138 @@ class BlockSync:
                 port = None
             if port is not None:
                 self._presync_states.pop((host, port), None)
+
+        # If this peer held in-flight blocks and we still have queued headers,
+        # schedule an immediate re-request instead of waiting for sync_loop.
+        if hashes_to_drop:
+            self._wake_sync_loop()
+            if self._validated_headers:
+                try:
+                    loop = asyncio.get_running_loop()
+                    loop.create_task(self._request_next_blocks())
+                except RuntimeError:
+                    pass
+
+    def _wake_sync_loop(self) -> None:
+        """Wake sync_loop immediately if it is sleeping between ticks."""
+        ev = getattr(self, "_sync_wakeup", None)
+        if ev is not None:
+            ev.set()
+
+    async def on_block_notfound(self, peer: Peer, block_hashes: list[bytes]) -> None:
+        """A peer replied ``notfound`` for requested block hash(es): drop its
+        in-flight claim, mark it stalled for those hashes, and immediately
+        rotate to another peer rather than waiting out HEAD_TIMEOUT."""
+        rotated = False
+        for bh in block_hashes:
+            if self._block_request_peer.get(bh) is peer:
+                self.requested_blocks.pop(bh, None)
+                self._block_request_peer.pop(bh, None)
+                self._h1_last_issue.pop(bh, None)
+                self._tip_hedged_peers.pop(bh, None)
+                self._last_stalled_peer[bh] = peer
+                rotated = True
+        if rotated:
+            self._wake_sync_loop()
+            if self._validated_headers:
+                await self._request_next_blocks()
+
+    def accept_compact_block(
+        self,
+        block_hash: bytes,
+        header: bytes,
+        txs: list,
+        peer: Peer | None = None,
+    ) -> bool:
+        """Buffer a reconstructed BIP-152 compact block, ensure its header is
+        queued in ``_validated_headers``, and schedule an immediate drain.
+
+        Routes through ``_buffer_put`` so the entry is always timestamped in
+        ``_ibd_block_buffer_ts`` (eligible for orphan TTL reclamation) and
+        constructs ``Block`` directly from the parsed header + txs so the drain
+        skips redundant pure-Python ``Block.deserialize``.
+        """
+        from ouroboros.p2p_messages import encode_varint
+
+        try:
+            if self.db.has_block_hash(block_hash):
+                return False
+        except Exception:
+            pass
+        if self.is_block_failed(block_hash) or block_hash in self._perm_rejected_blocks:
+            return False
+
+        hdr, _ = BlockHeader.from_payload(header, 0)
+        raw = bytearray(header)
+        raw.extend(encode_varint(len(txs)))
+        for tx in txs:
+            raw.extend(tx.serialize_with_witness())
+        raw_bytes = bytes(raw)
+
+        blk = Block(
+            version=hdr.version,
+            prev_blockhash=hdr.prev_blockhash,
+            merkle_root=hdr.merkle_root,
+            timestamp=hdr.timestamp,
+            bits=hdr.bits,
+            nonce=hdr.nonce,
+            transactions=list(txs),
+            hash=block_hash,
+        )
+
+        if len(self._ibd_block_buffer) >= self._max_ibd_buffer and block_hash not in self._ibd_block_buffer:
+            logger.debug(
+                f"compact block dropped (buffer full): {block_hash.hex()[:16]}..."
+            )
+            return False
+
+        self._buffer_put(block_hash, (blk, raw_bytes))
+        self._compact_origin_hashes.add(block_hash)
+        if peer is not None:
+            self._block_source_peer_addr[block_hash] = f"{peer.host}:{peer.port}"
+        self.requested_blocks.pop(block_hash, None)
+        self._block_request_peer.pop(block_hash, None)
+        self._block_request_attempts.pop(block_hash, None)
+        self._h1_last_issue.pop(block_hash, None)
+        self._tip_hedged_peers.pop(block_hash, None)
+        self._blk_buffered += 1
+
+        async def _enqueue_and_drain() -> None:
+            try:
+                queued = any(bh == block_hash for bh, _ in self._validated_headers)
+                if not queued:
+                    network = getattr(self.peer_manager, "network", "mainnet")
+                    h_peer = peer
+                    if h_peer is None:
+                        from types import SimpleNamespace
+                        h_peer = SimpleNamespace(
+                            host="compact",
+                            port=0,
+                            score=100,
+                            adjust_score=lambda _d: None,
+                            is_connected=lambda: False,
+                            note_block_height=lambda _h: None,
+                            update_synced_headers=lambda _h: None,
+                        )
+                    hdr_netmsg = HeadersMessage(headers=[hdr]).to_network_message(network)
+                    await self.handle_headers(hdr_netmsg, h_peer, min_pow_checked=False)
+                # Ensure drain runs even if the header was already queued
+                # before the compact block arrived.
+                if self._validated_headers and self._validated_headers[0][0] in self._ibd_block_buffer:
+                    await self._drain_block_buffer()
+            except Exception as exc:
+                logger.debug(
+                    f"compact block enqueue/drain error for {block_hash.hex()[:16]}...: {exc}"
+                )
+
+        try:
+            loop = asyncio.get_running_loop()
+            task = loop.create_task(_enqueue_and_drain())
+            self._announce_tasks.add(task)
+            task.add_done_callback(self._announce_tasks.discard)
+        except RuntimeError:
+            pass
+        return True
 
     def _make_inv_handler(self, peer: Peer):
         async def handler(msg: NetworkMessage):
@@ -2499,12 +2677,17 @@ class BlockSync:
             except Exception as e:
                 logger.error(f"Error in sync loop: {e}", exc_info=True)
 
-            # During IBD, tick fast so timeout handling / re-requests don't
-            # wait 10s.  After IBD (header queue drained), slow down.
-            if self._validated_headers:
-                await asyncio.sleep(1)
-            else:
-                await asyncio.sleep(10)
+            # During IBD, tick fast (1 s).  At idle tip, sleep up to
+            # IDLE_SYNC_LOOP_SLEEP (2 s) and wake immediately via _sync_wakeup
+            # whenever a header, disconnect, or notfound arrives.
+            if self._sync_wakeup is None:
+                self._sync_wakeup = asyncio.Event()
+            self._sync_wakeup.clear()
+            sleep_s = 1.0 if self._validated_headers else IDLE_SYNC_LOOP_SLEEP
+            try:
+                await asyncio.wait_for(self._sync_wakeup.wait(), timeout=sleep_s)
+            except TimeoutError:
+                pass
 
     async def handle_inv(self, msg: NetworkMessage, peer: Peer):
         """Handle inventory announcement (blocks + transactions).
@@ -2812,6 +2995,7 @@ class BlockSync:
                 del self.requested_blocks[block_hash]
             self._block_request_peer.pop(block_hash, None)
             self._h1_last_issue.pop(block_hash, None)
+            self._tip_hedged_peers.pop(block_hash, None)
 
             # Core AcceptBlock -> AcceptBlockHeader: refuse any block flagged
             # BLOCK_FAILED_* ("duplicate-invalid") or whose parent is flagged
@@ -3296,6 +3480,10 @@ class BlockSync:
         if not self._ibd_block_buffer:
             return 0
         now = time.monotonic()
+        # Adopt any un-timestamped buffer entry (belt-and-braces so no bypass
+        # of _buffer_put can ever pin a block permanently outside TTL sweep).
+        for bh in self._ibd_block_buffer:
+            self._ibd_block_buffer_ts.setdefault(bh, now)
         wanted = {bh for bh, _ in self._validated_headers}
         expired = [
             bh
@@ -3310,8 +3498,10 @@ class BlockSync:
             self._ibd_block_buffer.pop(bh, None)
             self._ibd_block_buffer_ts.pop(bh, None)
             self._block_source_peer_addr.pop(bh, None)
+            self._compact_origin_hashes.discard(bh)
         for bh in stale_ts:
             self._ibd_block_buffer_ts.pop(bh, None)
+            self._compact_origin_hashes.discard(bh)
         if expired:
             logger.debug(
                 "TTL-swept %d orphan IBD-buffer block(s) (> %.0fs, not in "
@@ -3331,28 +3521,34 @@ class BlockSync:
         """
         if self._drain_lock is None:
             self._drain_lock = asyncio.Lock()
-        # If another drain task already holds the lock, skip this
-        # invocation — that task will drain everything currently
-        # buffered, so there is nothing for us to do.  Blocking on
-        # acquire would queue up a redundant second pass that does no
-        # useful work.
+        # If another drain task already holds the lock, latch ``_drain_pending``
+        # so the active drain runs one more pass before releasing the lock —
+        # otherwise a block/header arriving at the tail of block 1's connect
+        # would sit idle until sync_loop's next tick.
         if self._drain_lock.locked():
+            self._drain_pending = True
             return 0
         async with self._drain_lock:
             self._drain_lock_since = time.time()
             self._drain_lock_holder = asyncio.current_task()
             try:
-                # Core cs_main: the drain validates and connects under the
-                # chain lock shared with submitblock / the reorg engine /
-                # invalidate / reconsider / precious / dumptxoutset rollback
-                # (ouroboros.chainlock), handing it over between blocks.
+                total_connected = 0
                 _lock = self._chain_lock()
-                async with _lock:
-                    self._held_chain_lock = _lock
-                    try:
-                        return await self._drain_block_buffer_locked()
-                    finally:
-                        self._held_chain_lock = None
+                while True:
+                    self._drain_pending = False
+                    # Core cs_main: the drain validates and connects under the
+                    # chain lock shared with submitblock / the reorg engine /
+                    # invalidate / reconsider / precious / dumptxoutset rollback
+                    # (ouroboros.chainlock), handing it over between blocks.
+                    async with _lock:
+                        self._held_chain_lock = _lock
+                        try:
+                            total_connected += await self._drain_block_buffer_locked()
+                        finally:
+                            self._held_chain_lock = None
+                    if not self._drain_pending:
+                        break
+                return total_connected
             finally:
                 self._drain_lock_since = 0.0
                 self._drain_lock_holder = None
@@ -3447,6 +3643,7 @@ class BlockSync:
             self._block_request_peer.clear()
             self._h1_last_issue.clear()
             self._last_stalled_peer.clear()
+            self._tip_hedged_peers.clear()
             self._block_source_peer_addr.clear()
             self._compact_origin_hashes.clear()
             self._connecting_hashes.clear()
@@ -4182,9 +4379,25 @@ class BlockSync:
                         f"height {new_height}: {e}"
                     )
 
-            # Remove confirmed txs from mempool
+            # Remove confirmed txs from mempool off the event loop so
+            # acquiring mempool._lock never stalls P2P/RPC dispatch, while
+            # running BEFORE _tip_notifier.notify() to preserve Core's
+            # ConnectTip -> removeForBlock -> NotifyBlockTip consistency order.
             if self.mempool is not None:
-                self.mempool.remove_block_transactions(block)
+                await asyncio.to_thread(self.mempool.remove_block_transactions, block)
+
+            # Prune confirmed txs from per-peer trickle queues so low-fee
+            # entries held below a peer's feefilter cannot linger post-confirm.
+            if hasattr(self.peer_manager, "remove_confirmed_txs"):
+                try:
+                    confirmed_txids = [
+                        tx.get_txid() for tx in block.transactions
+                        if not getattr(tx, "is_coinbase", False)
+                    ]
+                    if confirmed_txids:
+                        self.peer_manager.remove_confirmed_txs(confirmed_txids)
+                except Exception:
+                    pass
 
             if self._zmq_publisher:
                 self._zmq_publisher.notify_block(block)
@@ -6814,7 +7027,12 @@ class BlockSync:
                 #       a PRESYNC→REDOWNLOAD transition that requires a
                 #       continuation even on a sub-2000 batch.
                 # Core: ProcessNextHeaders request_more logic — headerssync.cpp:84-89.
-                if len(headers_msg.headers) >= MAX_HEADERS_RESULTS or _presync_request_more:
+                # Sent BEFORE draining so a drain that empties _validated_headers
+                # cannot drop the continuation locator.
+                if (
+                    self._validated_headers
+                    and (len(headers_msg.headers) >= MAX_HEADERS_RESULTS or _presync_request_more)
+                ):
                     # Send continuation to the SAME peer (which is the sync
                     # peer).  This ensures sequential header batches from one
                     # peer, avoiding out-of-order interleaving.
@@ -6832,11 +7050,19 @@ class BlockSync:
                         logger.info(f"Requesting more headers after {last_hash.hex()[:16]}... from {target.host}")
                     except Exception as e:
                         logger.error(f"Failed to request continuation headers: {e}")
+
+                # If the frontier block body is ALREADY buffered (e.g., inv
+                # direct-fetch or compact block beat headers), drain it now
+                # instead of waiting up to IDLE_SYNC_LOOP_SLEEP in sync_loop.
+                if self._validated_headers and self._validated_headers[0][0] in self._ibd_block_buffer:
+                    await self._drain_block_buffer()
             elif self._validated_headers:
                 # Duplicate re-send of a gap we already queued (the live
                 # 1171-header loop): Core still calls FindNextBlocksToDownload
                 # after a known-headers message.  Do not wait for accepted>0.
                 await self._request_next_blocks()
+                if self._validated_headers and self._validated_headers[0][0] in self._ibd_block_buffer:
+                    await self._drain_block_buffer()
 
             # Resume-after-long-gap stall guard.  If N consecutive batches
             # accept nothing new AND we still have not requested a body,
@@ -9318,6 +9544,7 @@ class BlockSync:
         # process lifetime (it is bumped per timeout in _handle_timeouts).
         self._block_request_attempts.pop(block_hash, None)
         self._last_stalled_peer.pop(block_hash, None)
+        self._tip_hedged_peers.pop(block_hash, None)
         if first_req is not None:
             lat_s = connect_time - first_req
             if lat_s < 0:
@@ -9486,6 +9713,69 @@ class BlockSync:
         timed_out = head_timed_out + general_timed_out
 
         if not timed_out:
+            # At-tip fast hedge: when synced at tip (<= HEAD_OF_WINDOW queued)
+            # and tip+1 has waited >= TIP_HEDGE_DELAY on one announcer while
+            # another peer has ALSO announced tip+1, hedge a single getdata to
+            # that second announcer so a slow/congested peer cannot cause a
+            # 30-128 s tail stall.  Never fires during IBD or with a single peer.
+            if (
+                1 <= len(self._validated_headers) <= HEAD_OF_WINDOW
+                and hasattr(self.peer_manager, "get_all_ready_peers")
+            ):
+                frontier_hash = self._validated_headers[0][0]
+                frontier_height = int(current_height or 0) + 1
+                req_ts = self.requested_blocks.get(frontier_hash)
+                if (
+                    req_ts is not None
+                    and (now - req_ts) >= TIP_HEDGE_DELAY
+                    and frontier_hash not in self._ibd_block_buffer
+                    and frontier_hash not in self._connecting_hashes
+                    and not self.is_block_failed(frontier_hash)
+                ):
+                    current_peer = self._block_request_peer.get(frontier_hash)
+                    already_hedged = self._tip_hedged_peers.get(frontier_hash, set())
+                    # At most ONE hedged getdata per frontier hash so the 1 s
+                    # sync_loop tick never fans out across every connected peer.
+                    if not already_hedged:
+                        hedge_candidates = [
+                            p for p in self.peer_manager.get_all_ready_peers()
+                            if isinstance(p, Peer)
+                            and p.is_connected()
+                            and p is not current_peer
+                            and _can_serve_block_at(p, frontier_height)
+                            and getattr(p, "synced_headers", -1) >= frontier_height
+                        ]
+                        if hedge_candidates:
+                            hedge_candidates.sort(key=lambda p: -getattr(p, "score", 100))
+                            hedge_peer = hedge_candidates[0]
+                            network = getattr(self.peer_manager, "network", "mainnet")
+                            # Reserve before awaiting send_message to prevent
+                            # concurrent ticks from issuing duplicate hedges.
+                            hedged_set = self._tip_hedged_peers.setdefault(frontier_hash, set())
+                            hedged_set.add(hedge_peer)
+                            try:
+                                getdata = GetDataMessage(
+                                    inventory=[(MSG_WITNESS_BLOCK, frontier_hash)]
+                                )
+                                await hedge_peer.send_message(
+                                    getdata.to_network_message(network)
+                                )
+                                logger.info(
+                                    "At-tip hedge: requested tip+1 %s from second "
+                                    "announcer %s:%s after %.1fs on primary",
+                                    frontier_hash.hex()[:12],
+                                    hedge_peer.host,
+                                    hedge_peer.port,
+                                    now - req_ts,
+                                )
+                            except Exception as e:
+                                hedged_set.discard(hedge_peer)
+                                if not hedged_set:
+                                    self._tip_hedged_peers.pop(frontier_hash, None)
+                                logger.debug(
+                                    "At-tip hedge send to %s:%s failed: %s",
+                                    hedge_peer.host, hedge_peer.port, e,
+                                )
             return
 
         # Inv-shortcut fetches (handle_inv) of a hash that still has no

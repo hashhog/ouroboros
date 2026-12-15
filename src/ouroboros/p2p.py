@@ -232,6 +232,13 @@ KNOWN_FILTER_MAX_ENTRIES = 50_000
 # re-fetches the block as a full block if it is still wanted).
 MAX_CMPCT_IN_FLIGHT_PER_PEER = 16
 PARTIAL_CMPCT_TTL = 60.0  # seconds (GETBLOCKTXN_TIMEOUT)
+# Bitcoin Core net_processing.cpp: MAX_HIGH_BANDWIDTH_COMPACT_BLOCK_PEERS = 3.
+MAX_HB_COMPACT_PEERS = 3
+# Per-peer cap on TrickleQueue pending entries so a peer with a high BIP-133
+# feefilter cannot cause unbounded memory growth across unannounced txs.
+MAX_TRICKLE_PENDING = 10_000
+# TTL for stale failed-dial retry bookkeeping entries swept in maintain_connections.
+RETRY_RECORD_TTL = 3600.0
 
 # Bound on ``PeerManager.known_addrs``.  addrman itself is hard-bounded by
 # its fixed bucket count, but this parallel "every host:port ever gossiped"
@@ -312,6 +319,7 @@ class TrickleQueue:
 
         # Map wtxid -> TrickleEntry for fee information (BIP133 feefilter)
         self.wtxid_to_entry: dict[bytes, TrickleEntry] = {}
+        self._max_pending: int = MAX_TRICKLE_PENDING
 
         # Filter to track already-announced txs (like Core m_tx_inventory_known_filter).
         # Core uses a CRollingBloomFilter; we use an OrderedDict as a bounded
@@ -375,12 +383,34 @@ class TrickleQueue:
         if wtxid in self.pending_wtxids:
             return False
 
+        # Bound pending queue size (FIFO via dict insertion order) so a peer
+        # with a high BIP-133 feefilter cannot grow pending maps unboundedly.
+        while len(self.pending_wtxids) >= self._max_pending and self.wtxid_to_entry:
+            oldest_wtxid = next(iter(self.wtxid_to_entry))
+            self.wtxid_to_entry.pop(oldest_wtxid, None)
+            self.wtxid_to_txid.pop(oldest_wtxid, None)
+            self.pending_wtxids.discard(oldest_wtxid)
+
         self.pending_wtxids.add(wtxid)
         self.wtxid_to_txid[wtxid] = txid
         self.wtxid_to_entry[wtxid] = TrickleEntry(
             txid=txid, wtxid=wtxid, fee=fee, vsize=vsize
         )
         return True
+
+    def remove_txids(self, txids: set[bytes]) -> int:
+        """Remove confirmed/evicted transactions (by txid) from the pending queue."""
+        if not txids or not self.pending_wtxids:
+            return 0
+        to_drop = [
+            wtxid for wtxid, tid in self.wtxid_to_txid.items()
+            if tid in txids or wtxid in txids
+        ]
+        for wtxid in to_drop:
+            self.pending_wtxids.discard(wtxid)
+            self.wtxid_to_txid.pop(wtxid, None)
+            self.wtxid_to_entry.pop(wtxid, None)
+        return len(to_drop)
 
     def mark_known(self, txid: bytes, wtxid: bytes) -> None:
         """Mark a transaction as known to this peer (received from them)."""
@@ -797,6 +827,9 @@ class PeerManager:
         # BIP 152 compact-block state
         self.compact_block_version: int = 2
         self.cmpct_peers: set[str] = set()
+        # High-bandwidth compact-block peers (Core MAX_HIGH_BANDWIDTH_COMPACT_BLOCK_PEERS=3):
+        # peers we have sent sendcmpct(announce=True, version=2) to post-IBD.
+        self._hb_compact_peers: list[str] = []
         self._mempool = None
         self._on_compact_block = None
         self._database = None  # database for block lookups (getblocktxn)
@@ -2558,7 +2591,9 @@ class PeerManager:
                 # Remove from known if too many failures
                 if self.retry_counts[addr] >= 3:
                     self.known_addrs.discard(addr)
-                    logger.debug(f"Removed {addr} from known addresses after {self.retry_counts[addr]} failures")
+                    failures = self.retry_counts.pop(addr, 0)
+                    self.last_retry_time.pop(addr, None)
+                    logger.debug(f"Removed {addr} from known addresses after {failures} failures")
 
     async def connect_to_node(self, host: str, port: int) -> bool:
         """Connect to a specific peer by host and port (for addnode RPC).
@@ -2706,9 +2741,11 @@ class PeerManager:
                 self.addrman.mark_attempt(host, port)
                 if self.retry_counts[addr] >= 3:
                     self.known_addrs.discard(addr)
+                    failures = self.retry_counts.pop(addr, 0)
+                    self.last_retry_time.pop(addr, None)
                     logger.debug(
                         f"Removed {addr} from known addresses after "
-                        f"{self.retry_counts[addr]} failures"
+                        f"{failures} failures"
                     )
 
     def _should_retry(self, addr: str) -> bool:
@@ -2912,6 +2949,8 @@ class PeerManager:
         self._erlay_pending_recon.pop(addr, None)
         self._erlay_recon_started.pop(addr, None)
         self.cmpct_peers.discard(addr)
+        if addr in self._hb_compact_peers:
+            self._hb_compact_peers = [a for a in self._hb_compact_peers if a != addr]
         self._package_peers.discard(addr)
         self._addr_relay_counts.pop(addr, None)
         self._addr_relay_day.pop(addr, None)
@@ -3231,6 +3270,14 @@ class PeerManager:
                 except Exception:
                     logger.debug("partial-cmpct sweep raised", exc_info=True)
 
+                # Maintain up to MAX_HB_COMPACT_PEERS high-bandwidth compact-block
+                # peers once out of IBD (replaces disconnected HB peers and
+                # promotes initial HB peers when IBD finishes).
+                try:
+                    await self._maybe_promote_hb_compact_peers()
+                except Exception:
+                    logger.debug("hb-compact promotion raised", exc_info=True)
+
                 # Prune stale ban/misbehaviour state.  sweep_expired drops
                 # expired bans AND idle below-threshold score records (and
                 # caps their per-record events ring) — it had NO periodic
@@ -3263,6 +3310,16 @@ class PeerManager:
                             len(_stale_v1),
                             len(self._v1_only_addrs),
                         )
+                    # Sweep stale failed-dial retry bookkeeping entries so
+                    # addresses that failed 1-2 times and were never retried
+                    # do not accumulate indefinitely.
+                    _stale_retry = [
+                        _a for _a, _ts in list(self.last_retry_time.items())
+                        if _now - _ts > RETRY_RECORD_TTL
+                    ]
+                    for _a in _stale_retry:
+                        self.last_retry_time.pop(_a, None)
+                        self.retry_counts.pop(_a, None)
                 except Exception:
                     logger.debug("v1_only_addrs sweep raised", exc_info=True)
 
@@ -3477,6 +3534,81 @@ class PeerManager:
         except Exception as e:
             logger.warning(f"Failed to send sendcmpct to {peer.host}:{peer.port}: {e}")
 
+    def _invoke_compact_block_handler(
+        self, block_hash: bytes, header: bytes, txs: list, peer: Peer
+    ) -> None:
+        """Invoke the registered compact-block handler, passing *peer* if accepted."""
+        handler = self._on_compact_block
+        if not handler:
+            return
+        try:
+            handler(block_hash, header, txs, peer)
+        except TypeError:
+            # Backward compatibility with 3-arg handlers in tests/callers.
+            handler(block_hash, header, txs)
+
+    async def _maybe_promote_hb_compact_peers(self) -> int:
+        """Promote up to MAX_HB_COMPACT_PEERS ready witness peers to BIP-152
+        high-bandwidth compact-block relay (sendcmpct announce=True, version=2)
+        once out of IBD.  Mirrors Core MaybeSetPeerAsAnnouncingHeaderAndIDs."""
+        if self._in_initial_block_download():
+            return 0
+
+        # Prune disconnected/non-cmpct entries and deduplicate preserving order.
+        live_hb: list[str] = []
+        seen_hb: set[str] = set()
+        for a in self._hb_compact_peers:
+            if a in seen_hb:
+                continue
+            p = self.get_peer_by_addr(a)
+            if p is not None and p.is_connected() and a in self.cmpct_peers:
+                live_hb.append(a)
+                seen_hb.add(a)
+        self._hb_compact_peers = live_hb
+
+        if len(self._hb_compact_peers) >= MAX_HB_COMPACT_PEERS:
+            return 0
+
+        # Prefer outbound full-relay peers, then inbound, ordered by best latency
+        # and most recent block delivery.
+        candidates: list[tuple[int, float, float, str, Peer]] = []
+        for is_inbound, pool in ((0, self.peers), (1, self.inbound_peers)):
+            for a, p in list(pool.items()):
+                if a in seen_hb or a not in self.cmpct_peers:
+                    continue
+                if not p.is_connected():
+                    continue
+                if not (getattr(p, "services", 0) & NODE_WITNESS):
+                    continue
+                if getattr(p, "common_version", 70016) < 70014:
+                    continue
+                lat = p.min_ping if p.min_ping is not None else (p.latency or 999.0)
+                last_blk = getattr(p, "last_block_time", 0.0) or 0.0
+                candidates.append((is_inbound, -last_blk, lat, a, p))
+
+        candidates.sort()
+        promoted = 0
+        for _, _, _, a, p in candidates:
+            if len(self._hb_compact_peers) >= MAX_HB_COMPACT_PEERS:
+                break
+            if a in self._hb_compact_peers:
+                continue
+            # Reserve slot BEFORE awaiting send_message so concurrent on_sendcmpct
+            # / maintain_connections coroutines cannot double-select the same peer.
+            self._hb_compact_peers.append(a)
+            msg = SendCmpctMessage(announce=True, version=self.compact_block_version)
+            try:
+                await p.send_message(msg.to_network_message(self.network))
+                promoted += 1
+                logger.info(
+                    f"Promoted {a} to high-bandwidth compact-block peer "
+                    f"({len(self._hb_compact_peers)}/{MAX_HB_COMPACT_PEERS})"
+                )
+            except Exception as e:
+                self._hb_compact_peers = [x for x in self._hb_compact_peers if x != a]
+                logger.debug(f"Failed to promote HB compact peer {a}: {e}")
+        return promoted
+
     def _register_compact_handlers(self, peer: Peer, addr: str) -> None:
         """Wire up compact-block message handlers on a peer."""
         async def on_sendcmpct(msg: NetworkMessage):
@@ -3496,6 +3628,7 @@ class PeerManager:
                 peer.wants_cmpctblock = True
             logger.info(f"Peer {addr} supports compact blocks v{sc.version}"
                         f"{' (announce)' if sc.announce else ''}")
+            await self._maybe_promote_hb_compact_peers()
 
         async def on_cmpctblock(msg: NetworkMessage):
             from ouroboros.compact_blocks import (
@@ -3529,6 +3662,20 @@ class PeerManager:
                     f"block or parent is marked failed"
                 )
                 return
+
+            # Skip blocks we already have stored/connected so duplicate or
+            # unsolicited compact blocks never allocate partial state or leak
+            # into BlockSync._ibd_block_buffer.
+            if self._database is not None:
+                try:
+                    if self._database.has_block_hash(cb.block_hash):
+                        logger.debug(
+                            f"Ignoring already-known cmpctblock "
+                            f"{cb.block_hash.hex()[:16]}... from {addr}"
+                        )
+                        return
+                except Exception:
+                    pass
 
             # Bitcoin Core net_processing.cpp line 4576 depth gate:
             #   if (pindex->nHeight <= m_chainman.ActiveChain().Height() + 2)
@@ -3572,7 +3719,11 @@ class PeerManager:
                 return
 
             if self._mempool is not None:
-                partial_txs, missing = cb.reconstruct_partial(self._mempool)
+                # Off the event loop: SipHash matching walks all mempool wtxids
+                # (match_compact_block snapshots under mempool._lock first).
+                partial_txs, missing = await asyncio.to_thread(
+                    cb.reconstruct_partial, self._mempool
+                )
             else:
                 # No mempool — all txs are missing; allocate empty slots
                 total = len(cb.short_ids) + len(cb.prefilled_txs)
@@ -3582,10 +3733,12 @@ class PeerManager:
                     partial_txs[pf.index] = pf.tx
                 missing = [i for i in range(total) if partial_txs[i] is None]
 
+            peer.last_block_time = time.time()
             if not missing:
                 # All txs resolved immediately — fire the handler now.
-                if self._on_compact_block:
-                    self._on_compact_block(cb.block_hash, cb.header, partial_txs)
+                self._invoke_compact_block_handler(
+                    cb.block_hash, cb.header, partial_txs, peer
+                )
             else:
                 # Per-peer in-flight cap (Core MAX_BLOCKS_IN_TRANSIT_PER_PEER):
                 # before storing a new partial block, count this peer's
@@ -3726,8 +3879,10 @@ class PeerManager:
             # block (or its parent) was marked failed in the meantime.
             if self._is_cmpct_failed_in_sync(bt.block_hash, _cb):
                 return
-            if self._on_compact_block:
-                self._on_compact_block(bt.block_hash, _cb.header, partial_txs)
+            peer.last_block_time = time.time()
+            self._invoke_compact_block_handler(
+                bt.block_hash, _cb.header, partial_txs, peer
+            )
 
         async def on_getblocktxn(msg: NetworkMessage):
             """Handle getblocktxn: respond with requested transactions.
@@ -3819,17 +3974,34 @@ class PeerManager:
             logger.debug(f"Peer {addr} supports addrv2")
 
         async def on_notfound(msg: NetworkMessage):
-            from ouroboros.p2p_messages import MSG_WITNESS_TX, NotFoundMessage
+            from ouroboros.p2p_messages import (
+                INV_TYPE_BLOCK,
+                INV_TYPE_COMPACT_BLOCK,
+                MSG_WITNESS_BLOCK,
+                MSG_WITNESS_TX,
+                NotFoundMessage,
+            )
             nf = NotFoundMessage.from_payload(msg.payload)
             logger.debug(f"Peer {addr} notfound: {len(nf.inventory)} items")
             # A notfound answers the tx requests it names (Core
             # ReceivedResponse): free their per-peer in-flight slots.
             blk_sync = getattr(self, "block_sync", None)
             if blk_sync is not None and hasattr(blk_sync, "on_tx_answered"):
-                await blk_sync.on_tx_answered(
-                    peer, [h for t, h in nf.inventory
-                           if t in (INV_TYPE_TX, MSG_WITNESS_TX, MSG_WTX)]
-                )
+                tx_hashes = [
+                    h for t, h in nf.inventory
+                    if t in (INV_TYPE_TX, MSG_WITNESS_TX, MSG_WTX)
+                ]
+                if tx_hashes:
+                    await blk_sync.on_tx_answered(peer, tx_hashes)
+            # For block hashes, immediately clear the stalled peer and rotate
+            # the request to another peer instead of waiting out HEAD_TIMEOUT.
+            if blk_sync is not None and hasattr(blk_sync, "on_block_notfound"):
+                blk_hashes = [
+                    h for t, h in nf.inventory
+                    if t in (INV_TYPE_BLOCK, MSG_WITNESS_BLOCK, INV_TYPE_COMPACT_BLOCK)
+                ]
+                if blk_hashes:
+                    await blk_sync.on_block_notfound(peer, blk_hashes)
 
         async def on_mempool(msg: NetworkMessage):
             # BIP-35: gate the MEMPOOL handler on whether *we* advertised
@@ -5353,6 +5525,16 @@ class PeerManager:
                 del self._trickle_send_tasks[addr]
 
         task.add_done_callback(_done)
+
+    def remove_confirmed_txs(self, txids) -> int:
+        """Prune confirmed transaction ids from every peer's trickle queue."""
+        txid_set = set(txids)
+        if not txid_set or not self._trickle_queues:
+            return 0
+        removed = 0
+        for queue in list(self._trickle_queues.values()):
+            removed += queue.remove_txids(txid_set)
+        return removed
 
     def queue_tx_for_relay(
         self,
