@@ -4219,9 +4219,16 @@ class RPCServer:
         mempool = self.node.mempool
         info = mempool.get_mempool_info()
 
-        # Calculate total fees from all mempool entries
+        # Calculate total fees from all mempool entries (snapshot under _lock
+        # so concurrent background mempool.dat load cannot raise RuntimeError).
+        mp_lock = getattr(mempool, "_lock", None)
+        if mp_lock is not None:
+            with mp_lock:
+                entries_snap = list(mempool.transactions.values())
+        else:
+            entries_snap = list(mempool.transactions.values())
         total_fee_sat = 0
-        for _txid, entry in mempool.transactions.items():
+        for entry in entries_snap:
             total_fee_sat += entry.fee
 
         # Get unbroadcast count if tracked
@@ -4862,7 +4869,12 @@ class RPCServer:
         if not hasattr(self.node, "mempool") or self.node.mempool is None:
             return [] if not verbose else {}
 
-        txids = list(self.node.mempool.transactions.keys())
+        mp_lock = getattr(self.node.mempool, "_lock", None)
+        if mp_lock is not None:
+            with mp_lock:
+                txids = list(self.node.mempool.transactions.keys())
+        else:
+            txids = list(self.node.mempool.transactions.keys())
 
         # Bitcoin Core displays txids in BIG-ENDIAN (reverse-byte) hex order
         # at the RPC boundary; internal storage is little-endian. Match Core
@@ -5235,6 +5247,14 @@ class RPCServer:
         """
         if not hasattr(self.node, "mempool") or self.node.mempool is None:
             raise HTTPException(status_code=500, detail="Mempool not available")
+
+        # Bitcoin Core rpc/mempool.cpp savemempool: refuse to overwrite
+        # mempool.dat while the initial background load is still in progress.
+        if (
+            hasattr(self.node.mempool, "is_loaded")
+            and not self.node.mempool.is_loaded()
+        ):
+            raise RpcError(RPC_MISC_ERROR, "The mempool was not loaded yet")
 
         path = self._resolve_mempool_path(filepath)
         try:
@@ -17917,19 +17937,29 @@ class RPCServer:
         """Format a MempoolEntry the way Core v31.1 entryToJSON
         (rpc/mempool.cpp) does."""
         mempool = self.node.mempool
+        mp_lock = getattr(mempool, "_lock", None)
+        if mp_lock is not None:
+            with mp_lock:
+                return self._format_mempool_entry_locked(mempool, entry, txid_bytes)
+        return self._format_mempool_entry_locked(mempool, entry, txid_bytes)
+
+    def _format_mempool_entry_locked(
+        self, mempool, entry, txid_bytes: bytes
+    ) -> dict[str, Any]:
+        txs_snap = dict(mempool.transactions)
 
         # -- depends: Core collects the in-pool parents into a
         # std::set<std::string> of display hex, so sorted and unique.
         # inp.prev_txid is internal LE; JSON-RPC emits display-order (BE). W69.
         depends = sorted({
             inp.prev_txid[::-1].hex() for inp in entry.tx.inputs
-            if inp.prev_txid in mempool.transactions
+            if inp.prev_txid in txs_snap
         })
 
         # -- spentby: Core GetChildren sorts by CompareIteratorByHash, i.e.
         # uint256 order of the txid, which compares the INTERNAL bytes.
         children = set()
-        for other_txid, other_entry in mempool.transactions.items():
+        for other_txid, other_entry in txs_snap.items():
             if other_txid == txid_bytes:
                 continue
             for inp in other_entry.tx.inputs:

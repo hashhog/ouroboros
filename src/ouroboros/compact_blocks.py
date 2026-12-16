@@ -53,16 +53,16 @@ class ReadStatus(IntEnum):
     FAILED = 2    # reconstructed block mutation / short-ID collision
 
 
+_UNPACK_2Q = struct.Struct("<QQ").unpack
+_UNPACK_4Q = struct.Struct("<4Q").unpack
+
+
 def _siphash_2_4(key: bytes, data: bytes) -> int:
     """SipHash-2-4 keyed hash (returns 64-bit integer)."""
     assert len(key) == 16
-    k0 = int.from_bytes(key[0:8], "little")
-    k1 = int.from_bytes(key[8:16], "little")
+    k0, k1 = _UNPACK_2Q(key)
 
     MASK64 = 0xFFFFFFFFFFFFFFFF
-
-    def rotl(x, b):
-        return ((x << b) | (x >> (64 - b))) & MASK64
 
     v0 = k0 ^ 0x736F6D6570736575
     v1 = k1 ^ 0x646F72616E646F6D
@@ -70,67 +70,105 @@ def _siphash_2_4(key: bytes, data: bytes) -> int:
     v3 = k1 ^ 0x7465646279746573
 
     length = len(data)
-    blocks = length // 8
+    if length == 32:
+        # Fast path for 32-byte txids/wtxids (BIP-152 hot loop over 50k–80k
+        # mempool entries): avoids per-word slicing, int.from_bytes, and nested
+        # rotl closures while producing bit-for-bit identical output.
+        m0, m1, m2, m3 = _UNPACK_4Q(data)
+        for m in (m0, m1, m2, m3, 0x2000000000000000):
+            v3 ^= m
+            # Round 1
+            v0 = (v0 + v1) & MASK64
+            v1 = ((v1 << 13) | (v1 >> 51)) & MASK64
+            v1 ^= v0
+            v0 = ((v0 << 32) | (v0 >> 32)) & MASK64
+            v2 = (v2 + v3) & MASK64
+            v3 = ((v3 << 16) | (v3 >> 48)) & MASK64
+            v3 ^= v2
+            v0 = (v0 + v3) & MASK64
+            v3 = ((v3 << 21) | (v3 >> 43)) & MASK64
+            v3 ^= v0
+            v2 = (v2 + v1) & MASK64
+            v1 = ((v1 << 17) | (v1 >> 47)) & MASK64
+            v1 ^= v2
+            v2 = ((v2 << 32) | (v2 >> 32)) & MASK64
+            # Round 2
+            v0 = (v0 + v1) & MASK64
+            v1 = ((v1 << 13) | (v1 >> 51)) & MASK64
+            v1 ^= v0
+            v0 = ((v0 << 32) | (v0 >> 32)) & MASK64
+            v2 = (v2 + v3) & MASK64
+            v3 = ((v3 << 16) | (v3 >> 48)) & MASK64
+            v3 ^= v2
+            v0 = (v0 + v3) & MASK64
+            v3 = ((v3 << 21) | (v3 >> 43)) & MASK64
+            v3 ^= v0
+            v2 = (v2 + v1) & MASK64
+            v1 = ((v1 << 17) | (v1 >> 47)) & MASK64
+            v1 ^= v2
+            v2 = ((v2 << 32) | (v2 >> 32)) & MASK64
+            v0 ^= m
+    else:
+        blocks = length // 8
+        for i in range(blocks):
+            m = int.from_bytes(data[i * 8:(i + 1) * 8], "little")
+            v3 ^= m
+            for _ in range(2):
+                v0 = (v0 + v1) & MASK64
+                v1 = ((v1 << 13) | (v1 >> 51)) & MASK64
+                v1 ^= v0
+                v0 = ((v0 << 32) | (v0 >> 32)) & MASK64
+                v2 = (v2 + v3) & MASK64
+                v3 = ((v3 << 16) | (v3 >> 48)) & MASK64
+                v3 ^= v2
+                v0 = (v0 + v3) & MASK64
+                v3 = ((v3 << 21) | (v3 >> 43)) & MASK64
+                v3 ^= v0
+                v2 = (v2 + v1) & MASK64
+                v1 = ((v1 << 17) | (v1 >> 47)) & MASK64
+                v1 ^= v2
+                v2 = ((v2 << 32) | (v2 >> 32)) & MASK64
+            v0 ^= m
 
-    for i in range(blocks):
-        m = int.from_bytes(data[i * 8:(i + 1) * 8], "little")
+        tail = data[blocks * 8:]
+        m = (length & 0xFF) << 56
+        for j in range(len(tail)):
+            m |= tail[j] << (j * 8)
+
         v3 ^= m
         for _ in range(2):
             v0 = (v0 + v1) & MASK64
-            v1 = rotl(v1, 13)
+            v1 = ((v1 << 13) | (v1 >> 51)) & MASK64
             v1 ^= v0
-            v0 = rotl(v0, 32)
+            v0 = ((v0 << 32) | (v0 >> 32)) & MASK64
             v2 = (v2 + v3) & MASK64
-            v3 = rotl(v3, 16)
+            v3 = ((v3 << 16) | (v3 >> 48)) & MASK64
             v3 ^= v2
             v0 = (v0 + v3) & MASK64
-            v3 = rotl(v3, 21)
+            v3 = ((v3 << 21) | (v3 >> 43)) & MASK64
             v3 ^= v0
             v2 = (v2 + v1) & MASK64
-            v1 = rotl(v1, 17)
+            v1 = ((v1 << 17) | (v1 >> 47)) & MASK64
             v1 ^= v2
-            v2 = rotl(v2, 32)
+            v2 = ((v2 << 32) | (v2 >> 32)) & MASK64
         v0 ^= m
-
-    tail = data[blocks * 8:]
-    m = (length & 0xFF) << 56
-    for j in range(len(tail)):
-        m |= tail[j] << (j * 8)
-
-    v3 ^= m
-    for _ in range(2):
-        v0 = (v0 + v1) & MASK64
-        v1 = rotl(v1, 13)
-        v1 ^= v0
-        v0 = rotl(v0, 32)
-        v2 = (v2 + v3) & MASK64
-        v3 = rotl(v3, 16)
-        v3 ^= v2
-        v0 = (v0 + v3) & MASK64
-        v3 = rotl(v3, 21)
-        v3 ^= v0
-        v2 = (v2 + v1) & MASK64
-        v1 = rotl(v1, 17)
-        v1 ^= v2
-        v2 = rotl(v2, 32)
-    v0 ^= m
 
     v2 ^= 0xFF
     for _ in range(4):
         v0 = (v0 + v1) & MASK64
-        v1 = rotl(v1, 13)
+        v1 = ((v1 << 13) | (v1 >> 51)) & MASK64
         v1 ^= v0
-        v0 = rotl(v0, 32)
+        v0 = ((v0 << 32) | (v0 >> 32)) & MASK64
         v2 = (v2 + v3) & MASK64
-        v3 = rotl(v3, 16)
+        v3 = ((v3 << 16) | (v3 >> 48)) & MASK64
         v3 ^= v2
         v0 = (v0 + v3) & MASK64
-        v3 = rotl(v3, 21)
+        v3 = ((v3 << 21) | (v3 >> 43)) & MASK64
         v3 ^= v0
         v2 = (v2 + v1) & MASK64
-        v1 = rotl(v1, 17)
+        v1 = ((v1 << 17) | (v1 >> 47)) & MASK64
         v1 ^= v2
-        v2 = rotl(v2, 32)
+        v2 = ((v2 << 32) | (v2 >> 32)) & MASK64
 
     return (v0 ^ v1 ^ v2 ^ v3) & MASK64
 

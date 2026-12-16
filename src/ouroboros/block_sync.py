@@ -178,8 +178,11 @@ HEAD_TIMEOUT_MIN = 2.0
 HEAD_TIMEOUT_MAX_WEIGHT = 128.0  # seconds; 4 MiB @ 32 KiB/s
 # At-tip hedge delay (seconds): when synced at tip and a second peer has ALSO
 # announced tip+1, hedge tip+1 to that second announcer after this many seconds
-# so a single slow/congested announcer cannot cause a 30-128 s tail stall.
-TIP_HEDGE_DELAY = 5.0
+# so a slow/congested inbound announcer cannot push tip delay past ~2-3 s.
+TIP_HEDGE_DELAY = 1.2
+# Fast sync_loop poll cadence while waiting on an in-flight at-tip frontier
+# block so the 1.2 s hedge fires promptly instead of waiting up to 1.0 s extra.
+AT_TIP_INFLIGHT_SLEEP = 0.25
 # Idle tip sync_loop wake interval (seconds), reduced from 10 s and wakeable
 # immediately via _sync_wakeup so missed/async events never stall 10 s.
 IDLE_SYNC_LOOP_SLEEP = 2.0
@@ -257,6 +260,7 @@ from ouroboros.check_block import compute_merkle_root
 from ouroboros.database import Block, BlockchainDatabase, Transaction
 from ouroboros.p2p_messages import (
     INV_TYPE_BLOCK,
+    INV_TYPE_COMPACT_BLOCK,
     INV_TYPE_TX,
     MSG_WITNESS_BLOCK,
     MSG_WITNESS_TX,
@@ -531,17 +535,46 @@ def _can_serve_block_at(peer, height: int) -> bool:
     return True
 
 
-def _announcers_first(peers: list, height: int) -> list:
+def _tip_peer_sort_key(peer, peer_manager=None) -> tuple:
+    """Rank at-tip block-download peers: outbound before inbound, HB
+    compact-block peers before general compact-block peers before others,
+    then higher score, then lower latency."""
+    is_inbound = 1 if getattr(peer, "inbound", False) else 0
+    addr = f"{getattr(peer, 'host', '')}:{getattr(peer, 'port', 0)}"
+    cmpct_peers = getattr(peer_manager, "cmpct_peers", None)
+    hb_peers = getattr(peer_manager, "_hb_compact_peers", None)
+    not_hb = (
+        0 if (isinstance(hb_peers, (list, set, tuple)) and addr in hb_peers)
+        else 1
+    )
+    not_cmpct = (
+        0 if (isinstance(cmpct_peers, (set, list, tuple)) and addr in cmpct_peers)
+        else 1
+    )
+    score = getattr(peer, "score", 100)
+    if not isinstance(score, (int, float)):
+        score = 100
+    min_ping = getattr(peer, "min_ping", None)
+    latency = getattr(peer, "latency", None)
+    lat = (
+        float(min_ping)
+        if isinstance(min_ping, (int, float))
+        else (float(latency) if isinstance(latency, (int, float)) else 999.0)
+    )
+    return (is_inbound, not_hb, not_cmpct, -score, lat)
+
+
+def _announcers_first(peers: list, height: int, peer_manager=None) -> list:
     """``peers`` with those that announced a header at ``height`` or above
-    moved to the front, order otherwise kept.
+    moved to the front; within each group, prefer outbound and compact-block
+    peers over inbound peers, then score and latency.
 
     ``Peer.synced_headers`` is ouroboros' ``pindexBestKnownBlock``: it only
     advances on the peer's own header announcements and deliveries, never
     on VERSION startHeight.  Core fetches a block only from a peer whose
     pindexBestKnownBlock covers it (FindNextBlocksToDownload) and fetches a
     new tip from the announcing peer (HeadersDirectFetchBlocks).  The other
-    peers stay behind as a fallback.  Returns ``peers`` itself when nobody
-    announced.
+    peers stay behind as a fallback.
     """
     def _announced(p) -> bool:
         try:
@@ -551,9 +584,14 @@ def _announcers_first(peers: list, height: int) -> list:
 
     flags = [_announced(p) for p in peers]
     if not any(flags):
+        if peer_manager is not None:
+            return sorted(peers, key=lambda p: _tip_peer_sort_key(p, peer_manager))
         return peers
-    return ([p for p, f in zip(peers, flags) if f]
-            + [p for p, f in zip(peers, flags) if not f])
+    announcers = [p for p, f in zip(peers, flags) if f]
+    others = [p for p, f in zip(peers, flags) if not f]
+    announcers.sort(key=lambda p: _tip_peer_sort_key(p, peer_manager))
+    others.sort(key=lambda p: _tip_peer_sort_key(p, peer_manager))
+    return announcers + others
 
 
 def _distribute_blocks_round_robin(
@@ -1042,6 +1080,9 @@ class BlockSync:
         # as permanent block invalidity.  The drain drops such a failure and
         # re-requests the full witness block instead of perm-rejecting.
         self._compact_origin_hashes: set[bytes] = set()
+        # Hashes whose compact-block reconstruction failed validation; retries
+        # must request full MSG_WITNESS_BLOCK rather than looping on cmpctblock.
+        self._compact_failed_hashes: set[bytes] = set()
         self._blk_perm_rejected_dropped: int = 0
         # Unrequested bodies whose header was not queued (never buffered).
         self._blk_unrequested_unknown_header: int = 0
@@ -2040,6 +2081,9 @@ class BlockSync:
         )
         if block_hash in self._compact_origin_hashes:
             self._compact_origin_hashes.discard(block_hash)
+            if len(self._compact_failed_hashes) >= 256:
+                self._compact_failed_hashes.clear()
+            self._compact_failed_hashes.add(block_hash)
         else:
             self._punish_block_source(block_hash, token)
         self._block_source_peer_addr.pop(block_hash, None)
@@ -2547,6 +2591,18 @@ class BlockSync:
                 if self._header_sync_peer and not self._header_sync_peer.is_connected():
                     self._header_sync_peer = None  # Peer disconnected
 
+                # Release the designated header-sync peer once our chain +
+                # queued headers have caught up to its known height, so idle
+                # sync_loop ticks at tip do not spam getheaders every 2 s or
+                # demote healthy at-tip peers on stall timeout.
+                header_tip = int(best_height or 0) + len(self._validated_headers)
+                if (
+                    self._header_sync_peer
+                    and self._peer_known_height(self._header_sync_peer) <= header_tip
+                    and self._peer_key(self._header_sync_peer) not in self._lowwork_presync
+                ):
+                    self._header_sync_peer = None
+
                 if self._header_sync_peer and (now - self._header_sync_time > self._header_sync_stall_timeout):
                     # Sync peer stalled — switch to a different one.
                     # Core-parity NoBan exemption: a manually-pinned peer
@@ -2677,13 +2733,22 @@ class BlockSync:
             except Exception as e:
                 logger.error(f"Error in sync loop: {e}", exc_info=True)
 
-            # During IBD, tick fast (1 s).  At idle tip, sleep up to
-            # IDLE_SYNC_LOOP_SLEEP (2 s) and wake immediately via _sync_wakeup
-            # whenever a header, disconnect, or notfound arrives.
+            # During IBD, tick fast (1 s).  While waiting on an in-flight at-tip
+            # block, poll at AT_TIP_INFLIGHT_SLEEP (0.25 s) so the 1.2 s hedge
+            # fires promptly.  At idle tip, sleep up to IDLE_SYNC_LOOP_SLEEP
+            # (2 s) and wake immediately via _sync_wakeup.
             if self._sync_wakeup is None:
                 self._sync_wakeup = asyncio.Event()
             self._sync_wakeup.clear()
-            sleep_s = 1.0 if self._validated_headers else IDLE_SYNC_LOOP_SLEEP
+            if (
+                1 <= len(self._validated_headers) <= 8
+                and self.requested_blocks
+            ):
+                sleep_s = AT_TIP_INFLIGHT_SLEEP
+            elif self._validated_headers:
+                sleep_s = 1.0
+            else:
+                sleep_s = IDLE_SYNC_LOOP_SLEEP
             try:
                 await asyncio.wait_for(self._sync_wakeup.wait(), timeout=sleep_s)
             except TimeoutError:
@@ -3646,6 +3711,7 @@ class BlockSync:
             self._tip_hedged_peers.clear()
             self._block_source_peer_addr.clear()
             self._compact_origin_hashes.clear()
+            self._compact_failed_hashes.clear()
             self._connecting_hashes.clear()
             # Telemetry-only request→connect latency dict; clear with the
             # sibling maps so a bulk queue-drop doesn't orphan its entries.
@@ -4139,6 +4205,9 @@ class BlockSync:
                     # handle_block's _perm_rejected gate and the tip froze until
                     # a restart cleared the in-memory set.
                     self._compact_origin_hashes.discard(next_hash)
+                    if len(self._compact_failed_hashes) >= 256:
+                        self._compact_failed_hashes.clear()
+                    self._compact_failed_hashes.add(next_hash)
                     self._abandon_block_request(next_hash)
                     self._block_source_peer_addr.pop(next_hash, None)
                     logger.warning(
@@ -4188,6 +4257,7 @@ class BlockSync:
             # Clear peer-address tracking for successfully accepted block
             self._block_source_peer_addr.pop(next_hash, None)
             self._compact_origin_hashes.discard(next_hash)
+            self._compact_failed_hashes.discard(next_hash)
 
             # Post-validation connect gate: re-check BLOCK_FAILED_* right
             # before mutating the chainstate (covers concurrent invalidateblock
@@ -7888,6 +7958,31 @@ class BlockSync:
             frontier_hash.hex()[:12], peer.host, peer.port,
         )
 
+    def _should_request_compact_block(
+        self, peer: Peer, block_hash: bytes, at_tip: bool
+    ) -> bool:
+        """True if an at-tip getdata to *peer* should use BIP-152
+        INV_TYPE_COMPACT_BLOCK (4) instead of full MSG_WITNESS_BLOCK."""
+        if not at_tip:
+            return False
+        if block_hash in self._compact_failed_hashes:
+            return False
+        if not _can_serve_witness_blocks(peer):
+            return False
+        if self.mempool is None:
+            return False
+        txs = getattr(self.mempool, "transactions", None)
+        if not isinstance(txs, dict) or not txs:
+            return False
+        pm = self.peer_manager
+        if pm is None or not callable(getattr(pm, "_on_compact_block", None)):
+            return False
+        cmpct_peers = getattr(pm, "cmpct_peers", None)
+        if not isinstance(cmpct_peers, (set, list, tuple)):
+            return False
+        addr = f"{peer.host}:{peer.port}"
+        return addr in cmpct_peers
+
     async def _request_next_blocks(self):
         """Request blocks from the validated header queue up to the in-flight limit.
 
@@ -8025,7 +8120,7 @@ class BlockSync:
         # the same way, so tip+2 of a two-block burst is covered too.
         at_tip = len(self._validated_headers) <= HEAD_OF_WINDOW
         frontier_order = (
-            _announcers_first(candidates, frontier_height) if at_tip
+            _announcers_first(candidates, frontier_height, self.peer_manager) if at_tip
             else candidates
         )
 
@@ -8103,8 +8198,15 @@ class BlockSync:
                         )
                     if frontier_peer is not None:
                         try:
+                            req_inv_type = (
+                                INV_TYPE_COMPACT_BLOCK
+                                if self._should_request_compact_block(
+                                    frontier_peer, frontier_hash, at_tip
+                                )
+                                else MSG_WITNESS_BLOCK
+                            )
                             getdata = GetDataMessage(
-                                inventory=[(MSG_WITNESS_BLOCK, frontier_hash)]
+                                inventory=[(req_inv_type, frontier_hash)]
                             )
                             await frontier_peer.send_message(
                                 getdata.to_network_message(network)
@@ -8251,7 +8353,7 @@ class BlockSync:
             bh = item[1]
             stalled = self._last_stalled_peer.get(bh)
             order = (
-                _announcers_first(candidates, slot_height[bh])
+                _announcers_first(candidates, slot_height[bh], self.peer_manager)
                 if bh in slot_height else candidates
             )
             others = [p for p in order if p is not stalled]
@@ -9746,7 +9848,9 @@ class BlockSync:
                             and getattr(p, "synced_headers", -1) >= frontier_height
                         ]
                         if hedge_candidates:
-                            hedge_candidates.sort(key=lambda p: -getattr(p, "score", 100))
+                            hedge_candidates.sort(
+                                key=lambda p: _tip_peer_sort_key(p, self.peer_manager)
+                            )
                             hedge_peer = hedge_candidates[0]
                             network = getattr(self.peer_manager, "network", "mainnet")
                             # Reserve before awaiting send_message to prevent
