@@ -1413,7 +1413,10 @@ class BitcoinNode:
                 else:
                     loaded = await asyncio.to_thread(load_fn, mempool_path, initial_height)
 
-                if not cancel_ev.is_set() and self.running:
+                load_cancelled = bool(
+                    getattr(self.mempool, "_last_load_cancelled", False)
+                ) or (cancel_ev.is_set() and os.path.exists(mempool_path))
+                if not load_cancelled:
                     self._mempool_load_complete = True
                     if self.mempool is not None and hasattr(self.mempool, "set_loaded"):
                         self.mempool.set_loaded(True)
@@ -1425,7 +1428,7 @@ class BitcoinNode:
                 raise
             except Exception as e:
                 logger.warning(f"Background mempool.dat load failed: {e}")
-                if not cancel_ev.is_set() and self.running:
+                if not cancel_ev.is_set() or not os.path.exists(mempool_path):
                     self._mempool_load_complete = True
                     if self.mempool is not None and hasattr(self.mempool, "set_loaded"):
                         self.mempool.set_loaded(True)
@@ -1497,11 +1500,13 @@ class BitcoinNode:
                     logger.warning("Failed to save fee estimates: %s", e)
 
             # Persist mempool to disk — but if background startup loading of
-            # mempool.dat has not finished, do NOT overwrite an existing valid
-            # mempool.dat with an empty/partial pool.
+            # mempool.dat did not finish AND the original file is still on disk,
+            # do NOT overwrite it with an empty/partial pool.  If the loader
+            # already consumed/unlinked the file right as shutdown began, dump
+            # the loaded pool so mempool.dat is never lost.
             if self.mempool:
                 mempool_path = os.path.join(self.data_dir, "mempool.dat")
-                if getattr(self, "_mempool_load_complete", True):
+                if getattr(self, "_mempool_load_complete", True) or not os.path.exists(mempool_path):
                     self.mempool.dump_to_file(mempool_path)
                 else:
                     logger.info(

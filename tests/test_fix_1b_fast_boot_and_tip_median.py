@@ -940,3 +940,200 @@ def test_validate_block_single_utxo_batch_preserves_consensus():
         assumed_valid=True,
     )
     assert not ok3 and "Input not found" in err3
+
+
+@pytest.mark.asyncio
+async def test_concurrent_mempool_reads_safe_during_background_load(tmp_path):
+    """Concurrent RPC/mempool reads (get_mempool_info, by_fee_rate,
+    get_all_transactions, rpc_getmempoolinfo, rpc_getrawmempool) must never
+    raise RuntimeError/KeyError while background load_from_file mutates the
+    mempool on a worker thread."""
+    from ouroboros.rpc import RPCServer
+
+    utxos: dict[tuple[bytes, int], dict] = {}
+    txs: list[Transaction] = []
+    for i in range(120):
+        tx = _make_mempool_tx(i + 1, segwit=False)
+        txs.append(tx)
+        inp = tx.inputs[0]
+        utxos[(inp.prev_txid, inp.prev_vout)] = {
+            "txid": inp.prev_txid,
+            "vout": inp.prev_vout,
+            "value": 50_000 + i,
+            "script_pubkey": b"\x51",
+            "height": 1,
+            "is_coinbase": False,
+        }
+
+    db = _StubUtxoDB(utxos)
+    src_mp = Mempool(_SimpleValidator(db), require_standard=False)
+    for tx in txs:
+        ok, err = src_mp.add_transaction(tx, height=100)
+        assert ok, err
+
+    path = str(tmp_path / "mempool.dat")
+    assert src_mp.dump_to_file(path, use_xor=False) == len(txs)
+
+    mp = Mempool(_SimpleValidator(db), require_standard=False)
+    assert hasattr(mp, "set_loaded"), "Mempool missing set_loaded() for async load state"
+    mp.set_loaded(False)
+    stub_node = MagicMock()
+    stub_node.mempool = mp
+    stub_node.db = db
+    rpc = RPCServer.__new__(RPCServer)
+    rpc.node = stub_node
+
+    load_task = asyncio.create_task(
+        asyncio.to_thread(
+            mp.load_from_file,
+            path,
+            100,
+            cancel_event=threading.Event(),
+            yield_every=5,
+            yield_sleep=0.0005,
+        )
+    )
+
+    reads = 0
+    while not load_task.done():
+        info = await rpc.rpc_getmempoolinfo()
+        assert info["size"] >= 0
+        raw_ids = await rpc.rpc_getrawmempool(verbose=False)
+        assert isinstance(raw_ids, list)
+        _ = mp.get_mempool_info()
+        _ = mp.get_all_transactions()
+        _ = list(mp.by_fee_rate)
+        reads += 1
+        await asyncio.sleep(0.002)
+
+    loaded = await load_task
+    assert loaded == len(txs)
+    assert reads >= 1
+    assert len(mp.by_fee_rate) == len(txs)
+    # Verbose getrawmempool / _format_mempool_entry must also succeed cleanly.
+    verbose = await rpc.rpc_getrawmempool(verbose=True)
+    assert len(verbose) == len(txs)
+
+
+@pytest.mark.asyncio
+async def test_stop_racing_load_completion_never_loses_mempool_dat(tmp_path):
+    """If stop() fires right after background load_from_file finishes consuming
+    and unlinking mempool.dat (before _bg_mempool_load resumes on the event
+    loop), _stop_impl must still dump the loaded mempool so mempool.dat is
+    never lost."""
+    utxos: dict[tuple[bytes, int], dict] = {}
+    tx = _make_mempool_tx(42, segwit=False)
+    inp = tx.inputs[0]
+    utxos[(inp.prev_txid, inp.prev_vout)] = {
+        "txid": inp.prev_txid,
+        "vout": inp.prev_vout,
+        "value": 50_000,
+        "script_pubkey": b"\x51",
+        "height": 1,
+        "is_coinbase": False,
+    }
+    db = _StubUtxoDB(utxos)
+    src_mp = Mempool(_SimpleValidator(db), require_standard=False)
+    ok, err = src_mp.add_transaction(tx, height=100)
+    assert ok, err
+
+    mempool_path = tmp_path / "mempool.dat"
+    assert src_mp.dump_to_file(str(mempool_path), use_xor=False) == 1
+
+    unlinked = threading.Event()
+    allow_return = threading.Event()
+    rpc_started = asyncio.Event()
+    orig_load = Mempool.load_from_file
+
+    def _race_load(self, filepath, height, **kwargs):
+        # Run real load_from_file to completion (which unlinks mempool.dat),
+        # then pause right before returning so stop() sets self.running=False
+        # and cancel_ev.set() before _bg_mempool_load resumes.
+        self.require_standard = False
+        n = orig_load(self, filepath, height, **kwargs)
+        unlinked.set()
+        allow_return.wait(timeout=2.0)
+        return n
+
+    fake_db = MagicMock()
+    fake_db.get_best_block.return_value = (GENESIS_LE, 100)
+    fake_db.get_block.return_value = _StubBlk(0x1D00FFFF, int(time.time()), height=100)
+    fake_db.get_block_by_height.return_value = _StubBlk(0x1D00FFFF, int(time.time()), height=100)
+    fake_db.get_utxo.side_effect = db.get_utxo
+    fake_db.get_utxo_batch.side_effect = db.get_utxo_batch
+
+    fake_pm = MagicMock()
+    fake_pm.get_all_ready_peers.return_value = []
+    fake_pm.start = AsyncMock()
+    fake_pm.stop = AsyncMock()
+
+    fake_bs = MagicMock()
+    fake_bs.start = AsyncMock()
+    fake_bs.stop = AsyncMock()
+
+    fake_rpc = MagicMock()
+
+    async def _rpc_start():
+        rpc_started.set()
+        await asyncio.sleep(60)
+
+    fake_rpc.start = AsyncMock(side_effect=_rpc_start)
+
+    node = BitcoinNode(
+        data_dir=str(tmp_path),
+        network="regtest",
+        config={
+            "datadir": str(tmp_path),
+            "network": "regtest",
+            "listen": False,
+            "dnsseed": False,
+            "metrics_port": 0,
+        },
+    )
+
+    with (
+        patch("ouroboros.node.BlockchainDatabase", return_value=fake_db),
+        patch("ouroboros.node.TransactionValidator", return_value=_SimpleValidator(db)),
+        patch("ouroboros.node.PeerManager", return_value=fake_pm),
+        patch("ouroboros.node.BlockSync", return_value=fake_bs),
+        patch("ouroboros.node.RPCServer", return_value=fake_rpc),
+        patch.object(Mempool, "load_from_file", _race_load),
+        patch.object(BitcoinNode, "_main_loop", new_callable=AsyncMock) as mock_loop,
+        patch.dict(os.environ, {"OUROBOROS_LOOP_WATCHDOG": "0"}),
+    ):
+        stop_main = asyncio.Event()
+
+        async def _hold_main():
+            await stop_main.wait()
+
+        mock_loop.side_effect = _hold_main
+
+        start_task = asyncio.create_task(node.start(rpc_port=18443, p2p_port=18444))
+        try:
+            await asyncio.wait_for(rpc_started.wait(), timeout=1.0)
+            for _ in range(100):
+                if unlinked.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            assert unlinked.is_set(), "loader did not finish consuming mempool.dat"
+            assert not mempool_path.exists(), "expected loader to have unlinked mempool.dat"
+            assert tx.get_txid() in node.mempool.transactions
+
+            # Trigger stop() right in the window after unlink and before return.
+            stop_main.set()
+            stop_task = asyncio.create_task(node.stop())
+            await asyncio.sleep(0.02)
+            allow_return.set()
+            await asyncio.wait_for(stop_task, timeout=2.0)
+            await asyncio.wait_for(start_task, timeout=2.0)
+        finally:
+            allow_return.set()
+
+    # Shutdown MUST have re-dumped the loaded mempool instead of losing it.
+    assert mempool_path.exists(), (
+        "mempool.dat was permanently lost when stop() raced load completion"
+    )
+    verify_mp = Mempool(_SimpleValidator(db), require_standard=False)
+    assert verify_mp.load_from_file(str(mempool_path), height=100) == 1
+    assert tx.get_txid() in verify_mp.transactions
+

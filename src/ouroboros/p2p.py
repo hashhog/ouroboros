@@ -4026,7 +4026,12 @@ class PeerManager:
                 return
             if self._mempool is None:
                 return
-            all_txids = list(self._mempool.transactions.keys())
+            mp_lock = getattr(self._mempool, "_lock", None)
+            if mp_lock is not None:
+                with mp_lock:
+                    all_txids = list(self._mempool.transactions.keys())
+            else:
+                all_txids = list(self._mempool.transactions.keys())
             if not all_txids:
                 return
             # Use wtxid (MSG_WTX) inv type for peers that advertised

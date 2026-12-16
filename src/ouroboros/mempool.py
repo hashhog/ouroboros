@@ -2382,6 +2382,7 @@ class Mempool:
         # standalone/empty pools; BitcoinNode sets False while background
         # load_from_file is running.
         self._loaded: bool = True
+        self._last_load_cancelled: bool = False
 
         # Tracking
         self.current_size = 0  # bytes
@@ -4944,7 +4945,8 @@ class Mempool:
         Returns:
             List of all transactions
         """
-        txs = [entry.tx for entry in self.transactions.values()]
+        with self._lock:
+            txs = [entry.tx for entry in self.transactions.values()]
         return txs
 
     def get_transactions_by_fee_rate(self, limit: int | None = None) -> list[Transaction]:
@@ -4989,28 +4991,29 @@ class Mempool:
         Returns:
             Dictionary with mempool statistics
         """
-        if not self.transactions:
+        with self._lock:
+            if not self.transactions:
+                return {
+                    'size': 0,
+                    'bytes': 0,
+                    'max_size': self.max_size,
+                    'min_fee_rate': 0,
+                    'max_fee_rate': 0,
+                    'avg_fee_rate': 0,
+                }
+
+            fee_rates = [entry.fee_rate for entry in self.transactions.values()]
+
             return {
-                'size': 0,
-                'bytes': 0,
+                'size': len(self.transactions),
+                'bytes': self.get_total_tx_size(),
                 'max_size': self.max_size,
-                'min_fee_rate': 0,
-                'max_fee_rate': 0,
-                'avg_fee_rate': 0,
+                'min_fee_rate': min(fee_rates),
+                'max_fee_rate': max(fee_rates),
+                'avg_fee_rate': sum(fee_rates) / len(fee_rates),
+                'orphan_count': self.orphan_pool.size(),
+                'cluster_count': len(self._cluster_manager._clusters),
             }
-
-        fee_rates = [entry.fee_rate for entry in self.transactions.values()]
-
-        return {
-            'size': len(self.transactions),
-            'bytes': self.get_total_tx_size(),
-            'max_size': self.max_size,
-            'min_fee_rate': min(fee_rates),
-            'max_fee_rate': max(fee_rates),
-            'avg_fee_rate': sum(fee_rates) / len(fee_rates),
-            'orphan_count': self.orphan_pool.size(),
-            'cluster_count': len(self._cluster_manager._clusters),
-        }
 
     # ── Cluster Mempool Mining Interface ─────────────────────────────────
 
@@ -5653,16 +5656,18 @@ class Mempool:
     @property
     def by_fee_rate(self) -> list[bytes]:
         """Txids sorted by fee rate (lowest first), rebuilt lazily when dirty."""
-        if self._by_fee_rate_dirty:
-            txs = self.transactions
-            self._by_fee_rate_cache = sorted(txs, key=lambda tid: txs[tid].fee_rate)
-            self._by_fee_rate_dirty = False
-        return self._by_fee_rate_cache
+        with self._lock:
+            if self._by_fee_rate_dirty:
+                txs = self.transactions
+                self._by_fee_rate_cache = sorted(txs, key=lambda tid: txs[tid].fee_rate)
+                self._by_fee_rate_dirty = False
+            return self._by_fee_rate_cache
 
     @by_fee_rate.setter
     def by_fee_rate(self, value: list[bytes]) -> None:
-        self._by_fee_rate_cache = list(value)
-        self._by_fee_rate_dirty = False
+        with self._lock:
+            self._by_fee_rate_cache = list(value)
+            self._by_fee_rate_dirty = False
 
     def is_loaded(self) -> bool:
         """Return True once startup mempool.dat loading has completed."""
@@ -6112,9 +6117,11 @@ class Mempool:
         """
         from ouroboros.p2p_messages import TxMessage
 
+        self._last_load_cancelled = False
         if not os.path.exists(filepath):
             return 0
         if cancel_event is not None and cancel_event.is_set():
+            self._last_load_cancelled = True
             return 0
 
         loaded = 0
@@ -6148,7 +6155,8 @@ class Mempool:
                     yield_every=yield_every,
                     yield_sleep=yield_sleep,
                 )
-                if cancelled:
+                if cancelled or (cancel_event is not None and cancel_event.is_set()):
+                    self._last_load_cancelled = True
                     logger.info(
                         f"Mempool load from {filepath} cancelled after {loaded} txs "
                         "(preserving file)"
@@ -6245,7 +6253,8 @@ class Mempool:
                 if yield_every > 0 and (idx + 1) % yield_every == 0:
                     time.sleep(yield_sleep)
 
-            if cancelled:
+            if cancelled or (cancel_event is not None and cancel_event.is_set()):
+                self._last_load_cancelled = True
                 logger.info(
                     f"Mempool load from {filepath} cancelled after {loaded} txs "
                     "(preserving file)"
@@ -6285,7 +6294,11 @@ class Mempool:
         except Exception as e:
             logger.warning(f"Failed to load mempool from {filepath}: {e}")
 
-        # Remove the file after loading (one-shot) — only when not cancelled.
+        # Remove the file after loading (one-shot) — re-check cancel_event
+        # immediately before unlinking so shutdown never races past here.
+        if cancel_event is not None and cancel_event.is_set():
+            cancelled = True
+            self._last_load_cancelled = True
         if not cancelled:
             try:
                 os.remove(filepath)
