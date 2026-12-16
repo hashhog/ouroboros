@@ -101,9 +101,11 @@ def script_check_threads() -> int:
 try:
     import sync as _sync_module
     _has_sync_module = True
+    _rust_is_final_tx = getattr(_sync_module, "is_final_tx", None)
 except ImportError:
     _sync_module = None
     _has_sync_module = False
+    _rust_is_final_tx = None
 
 # Global signature cache instance (50,000 entries ~ Bitcoin Core default)
 SIG_CACHE = SigCache(max_entries=50_000)
@@ -1297,7 +1299,28 @@ class BlockValidator:
         if not valid:
             return False, error
 
-        # 6a. Validate block weight and sigops limits (witness-dependent).
+        # 6a. Batch-fetch all non-coinbase block input UTXOs once (after
+        #    _prefetch_block_inputs warmed the Rust cache) and reuse that
+        #    read-only snapshot across both _validate_block_limits (sigops)
+        #    and per-tx validate_transaction.  Collapses ~13k per-input /
+        #    per-tx FFI calls per full block down to 1 while preserving
+        #    identical consensus verdicts (intra-block outputs still overlay
+        #    on top, and spent_in_block still catches in-block double-spends).
+        prefetched_utxos: dict[tuple[bytes, int], dict | None] | None = None
+        if hasattr(self.db, "get_utxo_batch") and len(block.transactions) > 1:
+            unique_ops = list(dict.fromkeys(
+                (inp.prev_txid, inp.prev_vout)
+                for tx in block.transactions[1:]
+                for inp in tx.inputs
+            ))
+            if unique_ops:
+                batch = self.db.get_utxo_batch(unique_ops)
+                if isinstance(batch, list) and len(batch) == len(unique_ops):
+                    prefetched_utxos = dict(zip(unique_ops, batch))
+            else:
+                prefetched_utxos = {}
+
+        # Validate block weight and sigops limits (witness-dependent).
         #    height + hash are threaded in so P2SH/witness sigop counting is
         #    gated on the FINAL exception-aware script flags, exactly as Core's
         #    GetTransactionSigOpCost(tx, inputs, flags) does.  The stripped
@@ -1305,6 +1328,7 @@ class BlockValidator:
         valid, error = self._validate_block_limits(
             block, expected_height, block.hash,
             legacy_sigops_per_tx=legacy_sigops_per_tx,
+            prefetched_utxos=prefetched_utxos,
         )
         if not valid:
             return False, error
@@ -1503,6 +1527,7 @@ class BlockValidator:
                     script_check_queue=script_check_queue,
                     block_tx_index=i,
                     mtp_cache=bip68_mtp_cache,
+                    prefetched_utxos=prefetched_utxos,
                 )
                 if not valid:
                     return False, f"Transaction {i} invalid: {error}"
@@ -2116,6 +2141,7 @@ class BlockValidator:
         height: int | None = None,
         block_hash: bytes | None = None,
         legacy_sigops_per_tx: list[int] | None = None,
+        prefetched_utxos: dict[tuple[bytes, int], dict | None] | None = None,
     ) -> tuple[bool, str]:
         """Validate block weight and sigops cost limits.
 
@@ -2205,7 +2231,11 @@ class BlockValidator:
                 for inp in tx.inputs:
                     prev_spk = in_block_spks.get((inp.prev_txid, inp.prev_vout))
                     if prev_spk is None:
-                        utxo = self.db.get_utxo(inp.prev_txid, inp.prev_vout)
+                        op_key = (inp.prev_txid, inp.prev_vout)
+                        if prefetched_utxos is not None and op_key in prefetched_utxos:
+                            utxo = prefetched_utxos[op_key]
+                        else:
+                            utxo = self.db.get_utxo(inp.prev_txid, inp.prev_vout)
                         if utxo is None:
                             continue
                         prev_spk = bytes(utxo["script_pubkey"])
@@ -2969,6 +2999,7 @@ class TransactionValidator:
         script_check_queue: list | None = None,
         block_tx_index: int = 0,
         mtp_cache: dict | None = None,
+        prefetched_utxos: dict[tuple[bytes, int], dict | None] | None = None,
     ) -> tuple[bool, str]:
         """Validate *tx* at *height* (structure, inputs, locktime, scripts); returns ``(ok, error_message)``.
 
@@ -3035,7 +3066,21 @@ class TransactionValidator:
         # the same block.  Prior code gated batch on `not needs_intra`, which
         # forced every tx that followed an intra-block dep onto the per-input
         # slow path even though most of its inputs still came from the DB.
-        if hasattr(self.db, 'get_utxo_batch') and tx.inputs:
+        if prefetched_utxos is not None and tx.inputs:
+            for tx_in in tx.inputs:
+                op = (tx_in.prev_txid, tx_in.prev_vout)
+                if op in prefetched_utxos:
+                    utxo = prefetched_utxos[op]
+                else:
+                    utxo = self.db.get_utxo(tx_in.prev_txid, tx_in.prev_vout)
+                if utxo is None and intra_block_utxos:
+                    utxo = intra_block_utxos.get(op)
+                if utxo is None:
+                    return False, f"Input not found: {tx_in.prev_txid.hex()}:{tx_in.prev_vout}"
+                input_utxos.append(utxo)
+                input_amounts.append(utxo['value'])
+                input_script_pubkeys.append(bytes(utxo['script_pubkey']))
+        elif hasattr(self.db, 'get_utxo_batch') and tx.inputs:
             outpoints = [(tx_in.prev_txid, tx_in.prev_vout) for tx_in in tx.inputs]
             batch = self.db.get_utxo_batch(outpoints)
             for i, (tx_in, utxo) in enumerate(zip(tx.inputs, batch)):
@@ -3150,12 +3195,9 @@ class TransactionValidator:
         # Prefer the Rust is_final_tx implementation when available — it has
         # no special-case fallbacks and mirrors Core's IsFinalTx exactly.
         # Ref: Bitcoin Core consensus/tx_verify.cpp:17-37
-        try:
-            from sync import is_final_tx as _rust_is_final_tx
+        if _rust_is_final_tx is not None:
             sequences = [inp.sequence for inp in tx.inputs]
             return _rust_is_final_tx(tx.locktime, sequences, block_height, block_mtp)
-        except ImportError:
-            pass
 
         # Pure-Python fallback (used only when Rust sync module unavailable).
         # Mirrors Core IsFinalTx exactly — no silent-accept on missing MTP.

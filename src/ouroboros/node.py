@@ -6,9 +6,11 @@ database, validation, mempool, peer management, block synchronization, and RPC s
 """
 
 import asyncio
+import inspect
 import logging
 import os
 import signal
+import threading
 import time
 from pathlib import Path
 
@@ -180,6 +182,9 @@ class BitcoinNode:
         # (Core net_processing: 5 min) so we don't scan the pool every tick.
         self._last_mempool_expire: float = 0.0
         self._rpc_task: asyncio.Task | None = None
+        self._mempool_load_task: asyncio.Task | None = None
+        self._mempool_load_cancel: threading.Event | None = None
+        self._mempool_load_complete: bool = True
         self._shutdown_event: asyncio.Event | None = None
         # The one shared shutdown task; see stop().
         self._stop_task: asyncio.Task | None = None
@@ -290,7 +295,10 @@ class BitcoinNode:
                 max_size=max_mempool_bytes(self.config),
             )
 
-            # Reload persisted mempool (if available)
+            # Check persisted mempool presence — actual load runs asynchronously
+            # AFTER P2P, BlockSync, and RPC servers are up (matching Bitcoin
+            # Core's background ThreadImport / LoadMempool) so revalidating
+            # ~80k persisted txs never blocks RPC/P2P startup.
             mempool_path = os.path.join(self.data_dir, "mempool.dat")
             try:
                 tip_hash, chain_height = self.db.get_best_block()
@@ -301,7 +309,10 @@ class BitcoinNode:
                 tip_hash, chain_height = self.db.get_best_block()
             if bytes(tip_hash) == bytes(32):
                 tip_hash, chain_height = self._handle_zero_tip(chain_height)
-            self.mempool.load_from_file(mempool_path, chain_height)
+            has_persisted_mempool = os.path.exists(mempool_path)
+            self._mempool_load_complete = not has_persisted_mempool
+            if hasattr(self.mempool, "set_loaded"):
+                self.mempool.set_loaded(not has_persisted_mempool)
 
             # Initialize fee estimator
             self.fee_estimator = FeeEstimator()
@@ -900,6 +911,13 @@ class BitcoinNode:
             self.running = True
             logger.info("Bitcoin node started successfully")
 
+            # Load persisted mempool.dat asynchronously now that P2P, BlockSync,
+            # and RPC are up.  Runs in a worker thread with per-tx lock handoff
+            # and cooperative cancellation so incoming RPCs and live tip blocks
+            # are never starved, and mid-load shutdown preserves mempool.dat.
+            if has_persisted_mempool and self.mempool is not None:
+                self._start_background_mempool_load(mempool_path, chain_height)
+
             # EVENT-LOOP STARVATION WATCHDOG — ON by default (disable with
             # OUROBOROS_LOOP_WATCHDOG=0).
             #
@@ -1352,12 +1370,94 @@ class BitcoinNode:
             self._stop_task = task
         await asyncio.shield(task)
 
+    def _start_background_mempool_load(self, mempool_path: str, initial_height: int) -> None:
+        """Kick off background mempool.dat loading without blocking RPC/P2P."""
+        cancel_ev = threading.Event()
+        self._mempool_load_cancel = cancel_ev
+        self._mempool_load_complete = False
+        if self.mempool is not None and hasattr(self.mempool, "set_loaded"):
+            self.mempool.set_loaded(False)
+
+        async def _bg_mempool_load() -> None:
+            try:
+                def _current_height() -> int:
+                    try:
+                        _, h = self.db.get_best_block()
+                        return int(h)
+                    except Exception:
+                        return int(initial_height)
+
+                load_fn = self.mempool.load_from_file
+                try:
+                    sig = inspect.signature(load_fn)
+                    supports_bg = (
+                        "cancel_event" in sig.parameters
+                        or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD
+                            for p in sig.parameters.values()
+                        )
+                    )
+                except (TypeError, ValueError):
+                    supports_bg = False
+
+                if supports_bg:
+                    loaded = await asyncio.to_thread(
+                        load_fn,
+                        mempool_path,
+                        initial_height,
+                        cancel_event=cancel_ev,
+                        height_provider=_current_height,
+                        yield_every=32,
+                        yield_sleep=0.001,
+                    )
+                else:
+                    loaded = await asyncio.to_thread(load_fn, mempool_path, initial_height)
+
+                if not cancel_ev.is_set() and self.running:
+                    self._mempool_load_complete = True
+                    if self.mempool is not None and hasattr(self.mempool, "set_loaded"):
+                        self.mempool.set_loaded(True)
+                    logger.info(
+                        "Background mempool.dat load complete (%d txs)", loaded
+                    )
+            except asyncio.CancelledError:
+                cancel_ev.set()
+                raise
+            except Exception as e:
+                logger.warning(f"Background mempool.dat load failed: {e}")
+                if not cancel_ev.is_set() and self.running:
+                    self._mempool_load_complete = True
+                    if self.mempool is not None and hasattr(self.mempool, "set_loaded"):
+                        self.mempool.set_loaded(True)
+
+        self._mempool_load_task = asyncio.create_task(_bg_mempool_load())
+
     async def _stop_impl(self):
         """The shutdown sequence; run once, via :meth:`stop`."""
         logger.info("Stopping Bitcoin node...")
         self.running = False
 
         try:
+            # Signal and await background mempool load before stopping
+            # components or touching mempool.dat so the worker thread exits
+            # cleanly and never races shutdown or clobbers mempool.dat.
+            cancel_ev = getattr(self, "_mempool_load_cancel", None)
+            if cancel_ev is not None:
+                cancel_ev.set()
+            load_task = getattr(self, "_mempool_load_task", None)
+            if load_task is not None and not load_task.done():
+                logger.info("Stopping background mempool.dat load...")
+                try:
+                    await asyncio.wait_for(asyncio.shield(load_task), timeout=5.0)
+                except TimeoutError:
+                    load_task.cancel()
+                    try:
+                        await load_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
+                except (asyncio.CancelledError, Exception) as e:
+                    logger.debug(f"Background mempool load stopped: {e}")
+
             # Stop block sync
             if self.block_sync:
                 logger.info("Stopping block synchronization...")
@@ -1396,10 +1496,19 @@ class BitcoinNode:
                 except Exception as e:
                     logger.warning("Failed to save fee estimates: %s", e)
 
-            # Persist mempool to disk
+            # Persist mempool to disk — but if background startup loading of
+            # mempool.dat has not finished, do NOT overwrite an existing valid
+            # mempool.dat with an empty/partial pool.
             if self.mempool:
                 mempool_path = os.path.join(self.data_dir, "mempool.dat")
-                self.mempool.dump_to_file(mempool_path)
+                if getattr(self, "_mempool_load_complete", True):
+                    self.mempool.dump_to_file(mempool_path)
+                else:
+                    logger.info(
+                        "Skipping mempool.dat save: background startup load "
+                        "did not finish (preserving existing %s)",
+                        mempool_path,
+                    )
 
             # Remove cookie file on clean shutdown
             delete_cookie(self.data_dir)

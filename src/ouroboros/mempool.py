@@ -13,6 +13,7 @@ import os
 import random
 import struct
 import threading
+import time
 from ouroboros import clock as _clock
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -1966,6 +1967,9 @@ class MempoolEntry:
     # Reference: Bitcoin Core policy/ephemeral_policy.cpp
     has_ephemeral_dust: bool = False
     ephemeral_child: bytes | None = None  # txid of child spending our dust
+    # Cached wtxid (populated on insertion) so remove_transaction does not
+    # re-serialize and double-SHA256 every SegWit transaction on block confirm.
+    wtxid: bytes = b""
 
     @property
     def vsize(self) -> int:
@@ -2369,8 +2373,15 @@ class Mempool:
         # before insertion), so this is a 1:1 map.
         self.spender_by_outpoint: dict[OutPoint, bytes] = {}
 
-        # Sorted by fee rate (for mining)
-        self.by_fee_rate: list[bytes] = []  # txids sorted by fee rate (lowest first)
+        # Sorted by fee rate (for mining) — lazily rebuilt on read so add/remove
+        # stay O(1) instead of O(N) list insert/scan on 50k–80k-tx pools.
+        self._by_fee_rate_cache: list[bytes] = []  # txids sorted by fee rate (lowest first)
+        self._by_fee_rate_dirty: bool = False
+        # Whether initial startup load from mempool.dat has finished (Core
+        # CTxMemPool::IsLoaded / getmempoolinfo.loaded). Defaults True for
+        # standalone/empty pools; BitcoinNode sets False while background
+        # load_from_file is running.
+        self._loaded: bool = True
 
         # Tracking
         self.current_size = 0  # bytes
@@ -3447,6 +3458,7 @@ class Mempool:
             wtxid = tx.get_wtxid()
         except Exception:
             wtxid = txid
+        entry.wtxid = wtxid
         self.wtxid_to_txid[wtxid] = txid
         self.current_size += tx_size
         self._track_core_usage_added(tx)
@@ -4375,20 +4387,21 @@ class Mempool:
             if child_entry:
                 child_entry.parents.discard(txid)
 
-        # Remove from sorted list
-        if txid in self.by_fee_rate:
-            self.by_fee_rate.remove(txid)
+        # Mark fee-rate index dirty (O(1) instead of O(N) list scan/remove).
+        self._by_fee_rate_dirty = True
 
         del self.transactions[txid]
         # Core removeUnchecked -> RemoveUnbroadcastTx.
         self.unbroadcast_txids.discard(txid)
-        # BIP 152 / BIP 339 dual index — drop the wtxid mapping.  Compute
-        # wtxid from the entry we still have a handle on; for non-segwit
-        # transactions wtxid == txid.
-        try:
-            wtxid = entry.tx.get_wtxid()
-        except Exception:
-            wtxid = txid
+        # BIP 152 / BIP 339 dual index — drop the wtxid mapping using the
+        # cached wtxid when available so SegWit txs are not re-serialized on
+        # every block-confirm removal.
+        wtxid = entry.wtxid
+        if not wtxid:
+            try:
+                wtxid = entry.tx.get_wtxid()
+            except Exception:
+                wtxid = txid
         # Defensive: only pop if the wtxid maps back to this txid
         # (the table can briefly disagree if two txs share a wtxid because
         # of equal txid/non-witness, which Core forbids but we don't).
@@ -4458,7 +4471,7 @@ class Mempool:
                 txid = tx.get_txid()
                 if txid in self.transactions:
                     _note(txid)
-                    self.remove_transaction(txid, _skip_recount=True)
+                    self._remove_transaction_inner(txid, _skip_recount=True)
                     removed_ids.append(txid)
                 # removeConflicts (txmempool.cpp removeForBlock): a pool tx
                 # that spends an outpoint THIS block tx spends is a spend of a
@@ -4475,7 +4488,7 @@ class Mempool:
                     for doomed in self._collect_descendants(conflict):
                         if doomed in self.transactions:
                             _note(doomed)
-                            self.remove_transaction(
+                            self._remove_transaction_inner(
                                 doomed, _skip_recount=True, _reason="conflict"
                             )
                             removed_ids.append(doomed)
@@ -4945,8 +4958,9 @@ class Mempool:
             List of transactions sorted by fee rate (highest first)
         """
         # by_fee_rate is sorted lowest to highest, so we reverse it
-        txids = self.by_fee_rate[-limit:] if limit else self.by_fee_rate
-        return [self.transactions[txid].tx for txid in reversed(txids)]
+        with self._lock:
+            txids = self.by_fee_rate[-limit:] if limit else self.by_fee_rate
+            return [self.transactions[txid].tx for txid in reversed(txids)]
 
     def get_total_tx_size(self) -> int:
         """Sum of every entry's sigop-adjusted vsize: Core's GetTotalTxSize().
@@ -5594,6 +5608,12 @@ class Mempool:
             children=set(),
         )
         self.transactions[new_txid] = entry
+        try:
+            new_wtxid = new_tx.get_wtxid()
+        except Exception:
+            new_wtxid = new_txid
+        entry.wtxid = new_wtxid
+        self.wtxid_to_txid[new_wtxid] = new_txid
         self.current_size += new_size
         self._track_core_usage_added(new_tx)
         for inp in new_tx.inputs:
@@ -5630,19 +5650,31 @@ class Mempool:
         )
         return True, ""
 
+    @property
+    def by_fee_rate(self) -> list[bytes]:
+        """Txids sorted by fee rate (lowest first), rebuilt lazily when dirty."""
+        if self._by_fee_rate_dirty:
+            txs = self.transactions
+            self._by_fee_rate_cache = sorted(txs, key=lambda tid: txs[tid].fee_rate)
+            self._by_fee_rate_dirty = False
+        return self._by_fee_rate_cache
+
+    @by_fee_rate.setter
+    def by_fee_rate(self, value: list[bytes]) -> None:
+        self._by_fee_rate_cache = list(value)
+        self._by_fee_rate_dirty = False
+
+    def is_loaded(self) -> bool:
+        """Return True once startup mempool.dat loading has completed."""
+        return bool(self._loaded)
+
+    def set_loaded(self, loaded: bool) -> None:
+        """Set whether startup mempool.dat loading has completed."""
+        self._loaded = bool(loaded)
+
     def _insert_sorted_by_fee_rate(self, txid: bytes, fee_rate: float):
-        # Binary search and insert (maintains sorted order: lowest to highest)
-        left, right = 0, len(self.by_fee_rate)
-
-        while left < right:
-            mid = (left + right) // 2
-            mid_entry = self.transactions[self.by_fee_rate[mid]]
-            if mid_entry.fee_rate < fee_rate:
-                left = mid + 1
-            else:
-                right = mid
-
-        self.by_fee_rate.insert(left, txid)
+        # Mark sorted view dirty (O(1)); rebuilt lazily on by_fee_rate read.
+        self._by_fee_rate_dirty = True
 
     def _track_core_usage_added(self, tx: Transaction) -> None:
         """Account for an entry entering the pool (Core addNewTransaction)."""
@@ -5790,7 +5822,8 @@ class Mempool:
             self.wtxid_to_txid.clear()
             self.spent_outputs.clear()
             self.spender_by_outpoint.clear()
-            self.by_fee_rate.clear()
+            self._by_fee_rate_cache.clear()
+            self._by_fee_rate_dirty = False
             self.unbroadcast_txids.clear()
             self._cluster_manager.rebuild()  # Clear cluster data
             self.current_size = 0
@@ -5977,11 +6010,18 @@ class Mempool:
             return 0
 
     def _load_legacy_format(
-        self, raw: bytes, height: int
-    ) -> tuple[int, int]:
+        self,
+        raw: bytes,
+        height: int,
+        *,
+        cancel_event: threading.Event | None = None,
+        height_provider=None,
+        yield_every: int = 0,
+        yield_sleep: float = 0.0,
+    ) -> tuple[int, int, bool]:
         """Best-effort load from the pre-Core ``v1 byte`` dump format.
 
-        Returns ``(loaded, skipped)``.  Old format:
+        Returns ``(loaded, skipped, cancelled)``.  Old format:
             uint8 version=1, uint32 count, repeat[uint32 raw_len, raw,
             int64 fee, double time_added].
         """
@@ -5991,11 +6031,14 @@ class Mempool:
         skipped = 0
         offset = 0
         if len(raw) < 5:
-            return 0, 0
+            return 0, 0, False
         # Skip 1-byte version + 4-byte count
         count = struct.unpack_from("<I", raw, 1)[0]
         offset = 5
-        for _ in range(count):
+        cur_height = height
+        for idx in range(count):
+            if cancel_event is not None and cancel_event.is_set():
+                return loaded, skipped, True
             if offset + 4 > len(raw):
                 break
             raw_len = struct.unpack_from("<I", raw, offset)[0]
@@ -6011,22 +6054,50 @@ class Mempool:
             except Exception:
                 skipped += 1
                 continue
-            ok, _err = self.add_transaction(tx, height)
+            if height_provider is not None and (idx == 0 or (idx & 31) == 0):
+                try:
+                    cur_height = int(height_provider())
+                except Exception:
+                    pass
+            ok, _err = self.add_transaction(tx, cur_height)
             if ok:
                 txid = tx.get_txid()
-                if txid in self.transactions:
-                    self.transactions[txid].time_added = time_added
+                with self._lock:
+                    entry = self.transactions.get(txid)
+                    if entry is not None:
+                        entry.time_added = time_added
                 loaded += 1
             else:
                 skipped += 1
-        return loaded, skipped
+            if yield_every > 0 and (idx + 1) % yield_every == 0:
+                time.sleep(yield_sleep)
+        return loaded, skipped, False
 
-    def load_from_file(self, filepath: str, height: int) -> int:
+    def load_from_file(
+        self,
+        filepath: str,
+        height: int,
+        *,
+        cancel_event: threading.Event | None = None,
+        height_provider=None,
+        yield_every: int = 0,
+        yield_sleep: float = 0.0,
+    ) -> int:
         """Reload mempool from a Bitcoin Core compatible ``mempool.dat``.
 
         Each transaction is re-validated before being accepted (UTXOs may
         have changed since the dump was written).  Transactions that fail
         validation are silently skipped.
+
+        When invoked asynchronously at startup, callers may pass:
+        - ``cancel_event``: cooperative cancellation signal checked before each
+          transaction; if triggered mid-load, loading stops promptly and the
+          on-disk ``mempool.dat`` is left intact.
+        - ``height_provider``: callable returning the current chain tip height
+          so transactions loaded concurrently with new tip blocks validate
+          against the latest tip.
+        - ``yield_every`` / ``yield_sleep``: periodically yield the GIL so RPC
+          and P2P tip-block traffic are never starved during large loads.
 
         The legacy custom format produced by ouroboros < 2026-04-29 is
         auto-detected and converted: txs are re-loaded from the old layout
@@ -6043,9 +6114,12 @@ class Mempool:
 
         if not os.path.exists(filepath):
             return 0
+        if cancel_event is not None and cancel_event.is_set():
+            return 0
 
         loaded = 0
         skipped = 0
+        cancelled = False
         try:
             with open(filepath, "rb") as f:
                 raw = f.read()
@@ -6066,7 +6140,20 @@ class Mempool:
                     f"mempool.dat at {filepath} is in legacy ouroboros "
                     "format; converting on next dump"
                 )
-                loaded, skipped = self._load_legacy_format(raw, height)
+                loaded, skipped, cancelled = self._load_legacy_format(
+                    raw,
+                    height,
+                    cancel_event=cancel_event,
+                    height_provider=height_provider,
+                    yield_every=yield_every,
+                    yield_sleep=yield_sleep,
+                )
+                if cancelled:
+                    logger.info(
+                        f"Mempool load from {filepath} cancelled after {loaded} txs "
+                        "(preserving file)"
+                    )
+                    return loaded
                 logger.info(
                     f"Loaded {loaded} mempool transactions from {filepath}"
                     + (f" ({skipped} skipped)" if skipped else "")
@@ -6103,7 +6190,11 @@ class Mempool:
             tx_count = struct.unpack_from("<Q", body, offset)[0]
             offset += 8
 
-            for _ in range(tx_count):
+            cur_height = height
+            for idx in range(tx_count):
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
+                    break
                 # Parse one CTransaction-with-witness from `body[offset:]`.
                 # TxMessage.from_payload sets bytes_consumed for us.
                 try:
@@ -6123,12 +6214,20 @@ class Mempool:
                 n_fee_delta = struct.unpack_from("<q", body, offset)[0]
                 offset += 8
 
+                if height_provider is not None and (idx == 0 or (idx & 31) == 0):
+                    try:
+                        cur_height = int(height_provider())
+                    except Exception:
+                        pass
+
                 tx = tx_msg.transaction
-                ok, _err = self.add_transaction(tx, height)
+                ok, _err = self.add_transaction(tx, cur_height)
                 if ok:
                     txid = tx.get_txid()
-                    if txid in self.transactions:
-                        self.transactions[txid].time_added = float(n_time)
+                    with self._lock:
+                        entry = self.transactions.get(txid)
+                        if entry is not None:
+                            entry.time_added = float(n_time)
                     # FIX-76: restore per-tx nFeeDelta into map_deltas (Core
                     # parity: mempool_persist.cpp:99-102 PrioritiseTransaction
                     # for every recovered entry with non-zero delta).
@@ -6142,6 +6241,16 @@ class Mempool:
                     # it picks up its prioritisation).  Mirror that here.
                     if n_fee_delta != 0:
                         self.prioritise_transaction(tx.get_txid(), int(n_fee_delta))
+
+                if yield_every > 0 and (idx + 1) % yield_every == 0:
+                    time.sleep(yield_sleep)
+
+            if cancelled:
+                logger.info(
+                    f"Mempool load from {filepath} cancelled after {loaded} txs "
+                    "(preserving file)"
+                )
+                return loaded
 
             # mapDeltas tail + unbroadcast_txids.
             # FIX-76 (W120 brief-error closure for FIX-72): standalone deltas
@@ -6176,11 +6285,12 @@ class Mempool:
         except Exception as e:
             logger.warning(f"Failed to load mempool from {filepath}: {e}")
 
-        # Remove the file after loading (one-shot)
-        try:
-            os.remove(filepath)
-        except FileNotFoundError:
-            pass
+        # Remove the file after loading (one-shot) — only when not cancelled.
+        if not cancelled:
+            try:
+                os.remove(filepath)
+            except FileNotFoundError:
+                pass
 
         return loaded
 
