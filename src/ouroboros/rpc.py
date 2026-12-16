@@ -5248,6 +5248,14 @@ class RPCServer:
         if not hasattr(self.node, "mempool") or self.node.mempool is None:
             raise HTTPException(status_code=500, detail="Mempool not available")
 
+        # Bitcoin Core rpc/mempool.cpp savemempool: refuse to overwrite
+        # mempool.dat while the initial background load is still in progress.
+        if (
+            hasattr(self.node.mempool, "is_loaded")
+            and not self.node.mempool.is_loaded()
+        ):
+            raise RpcError(RPC_MISC_ERROR, "The mempool was not loaded yet")
+
         path = self._resolve_mempool_path(filepath)
         try:
             count = self.node.mempool.dump_to_file(path)

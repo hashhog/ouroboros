@@ -1137,3 +1137,122 @@ async def test_stop_racing_load_completion_never_loses_mempool_dat(tmp_path):
     assert verify_mp.load_from_file(str(mempool_path), height=100) == 1
     assert tx.get_txid() in verify_mp.transactions
 
+
+@pytest.mark.asyncio
+async def test_drop_unbound_compact_body_falls_back_to_witness_block(monkeypatch):
+    """If a compact-reconstructed block is dropped via _drop_unbound_body
+    (merkle/coinbase mismatch before validate_block), it must be recorded in
+    _compact_failed_hashes so the retry requests MSG_WITNESS_BLOCK instead of
+    looping on INV_TYPE_COMPACT_BLOCK."""
+    bs = _tip_sync(monkeypatch)
+    mp = Mempool(MagicMock(), require_standard=False)
+    seed_tx = _make_mempool_tx(1, segwit=False)
+    mp.transactions[seed_tx.get_txid()] = MempoolEntry(
+        tx=seed_tx, fee=500, fee_rate=2.5, size=200, time_added=0.0, height_added=0
+    )
+    bs.mempool = mp
+    bs.peer_manager._on_compact_block = bs.accept_compact_block
+
+    peer_out = _ready_peer("203.0.113.45", port=8333, inbound=False, score=100)
+    peer_out.update_synced_headers(1)
+    out_addr = f"{peer_out.host}:{peer_out.port}"
+    bs.peer_manager.cmpct_peers = {out_addr}
+    bs.peer_manager._hb_compact_peers = [out_addr]
+    bs.peer_manager.get_all_ready_peers.return_value = [peer_out]
+    bs._validated_headers = [(BLOCK_ONE_HASH, _block_one_header())]
+
+    # Mark the block as coming from compact-block reconstruction and drop it
+    # via the pre-validation unbound-body path.
+    bs._compact_origin_hashes.add(BLOCK_ONE_HASH)
+    bs._drop_unbound_body(BLOCK_ONE_HASH, "bad-txnmrklroot")
+
+    assert BLOCK_ONE_HASH not in bs._compact_origin_hashes
+    assert hasattr(bs, "_compact_failed_hashes"), "BlockSync missing _compact_failed_hashes"
+    assert BLOCK_ONE_HASH in bs._compact_failed_hashes
+
+    # Re-requesting the frontier must now use MSG_WITNESS_BLOCK, not compact.
+    await bs._request_next_blocks()
+    items = _block_getdata_items(peer_out)
+    assert items == [(MSG_WITNESS_BLOCK, BLOCK_ONE_HASH)], (
+        f"Expected MSG_WITNESS_BLOCK after _drop_unbound_body on compact block, got {items}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_savemempool_rejected_while_loading_and_dump_threadsafe(tmp_path):
+    """rpc_savemempool/rpc_dumpmempool must refuse while mempool.is_loaded() is
+    False (preserving existing mempool.dat), and dump_to_file() must snapshot
+    under _lock so concurrent inserts cannot raise RuntimeError or corrupt
+    tx_count."""
+    from ouroboros.rpc import RPC_MISC_ERROR, RpcError, RPCServer
+
+    utxos: dict[tuple[bytes, int], dict] = {}
+    txs: list[Transaction] = []
+    for i in range(100):
+        tx = _make_mempool_tx(i + 500, segwit=False)
+        txs.append(tx)
+        inp = tx.inputs[0]
+        utxos[(inp.prev_txid, inp.prev_vout)] = {
+            "txid": inp.prev_txid,
+            "vout": inp.prev_vout,
+            "value": 50_000 + i,
+            "script_pubkey": b"\x51",
+            "height": 1,
+            "is_coinbase": False,
+        }
+
+    db = _StubUtxoDB(utxos)
+    src_mp = Mempool(_SimpleValidator(db), require_standard=False)
+    for tx in txs:
+        ok, err = src_mp.add_transaction(tx, height=100)
+        assert ok, err
+
+    existing_path = tmp_path / "mempool.dat"
+    assert src_mp.dump_to_file(str(existing_path), use_xor=False) == len(txs)
+    original_bytes = existing_path.read_bytes()
+
+    # Part A: rpc_savemempool / rpc_dumpmempool refused while is_loaded() is False.
+    mp = Mempool(_SimpleValidator(db), require_standard=False)
+    assert hasattr(mp, "set_loaded"), "Mempool missing set_loaded()"
+    mp.set_loaded(False)
+    stub_node = MagicMock()
+    stub_node.data_dir = str(tmp_path)
+    stub_node.mempool = mp
+    stub_node.db = db
+    rpc = RPCServer.__new__(RPCServer)
+    rpc.node = stub_node
+
+    with pytest.raises(RpcError) as exc_info:
+        await rpc.rpc_savemempool()
+    assert exc_info.value.code == RPC_MISC_ERROR
+    assert "not loaded" in exc_info.value.message.lower()
+    assert existing_path.read_bytes() == original_bytes
+
+    # Part B: dump_to_file() running concurrently with background load_from_file()
+    # must never raise RuntimeError and must always write a consistent dump.
+    alt_dump = tmp_path / "snapshot.dat"
+    load_task = asyncio.create_task(
+        asyncio.to_thread(
+            mp.load_from_file,
+            str(existing_path),
+            100,
+            cancel_event=threading.Event(),
+            yield_every=4,
+            yield_sleep=0.001,
+        )
+    )
+    dumps = 0
+    while not load_task.done():
+        written = mp.dump_to_file(str(alt_dump), use_xor=False)
+        if written > 0:
+            check_mp = Mempool(_SimpleValidator(db), require_standard=False)
+            reloaded = check_mp.load_from_file(str(alt_dump), height=100)
+            assert reloaded == written, (
+                f"Inconsistent dump_to_file header/body: wrote {written}, reloaded {reloaded}"
+            )
+            dumps += 1
+        await asyncio.sleep(0.002)
+    assert await load_task == len(txs)
+    assert dumps >= 1
+
+

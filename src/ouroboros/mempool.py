@@ -5935,8 +5935,15 @@ class Mempool:
         if ``transactions`` is empty, the file IS written so deltas persist
         across restart (FIX-76, Core parity).
         """
-        count = len(self.transactions)
-        if count == 0 and not self.map_deltas:
+        # Snapshot entries and map_deltas atomically under _lock so concurrent
+        # background load_from_file or relay mutations cannot raise
+        # RuntimeError or write a mismatched tx_count header.
+        with self._lock:
+            entries_snap = list(self.transactions.values())
+            map_deltas_remaining = dict(self.map_deltas)
+
+        count = len(entries_snap)
+        if count == 0 and not map_deltas_remaining:
             # Remove stale file
             try:
                 os.remove(filepath)
@@ -5957,11 +5964,7 @@ class Mempool:
         # mempool_persist.cpp).
         body = bytearray()
         body.extend(struct.pack("<Q", count))  # uint64 mempool_transactions_to_write
-        # Snapshot under-lock once; we then mutate the LOCAL copy as we walk
-        # entries so the post-loop tail block only contains standalone deltas.
-        with self._lock:
-            map_deltas_remaining = dict(self.map_deltas)
-        for entry in self.transactions.values():
+        for entry in entries_snap:
             raw = entry.tx.serialize_with_witness()
             body.extend(raw)
             body.extend(struct.pack("<q", int(entry.time_added)))  # int64 nTime

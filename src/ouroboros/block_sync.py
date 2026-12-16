@@ -2081,6 +2081,9 @@ class BlockSync:
         )
         if block_hash in self._compact_origin_hashes:
             self._compact_origin_hashes.discard(block_hash)
+            if len(self._compact_failed_hashes) >= 256:
+                self._compact_failed_hashes.clear()
+            self._compact_failed_hashes.add(block_hash)
         else:
             self._punish_block_source(block_hash, token)
         self._block_source_peer_addr.pop(block_hash, None)
