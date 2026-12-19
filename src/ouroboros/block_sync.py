@@ -747,6 +747,9 @@ class BlockSync:
         self._last_stalled_peer: dict[bytes, Peer] = {}
         # Peers already sent a hedged at-tip getdata for a given frontier hash.
         self._tip_hedged_peers: dict[bytes, set[Peer]] = {}
+        # Frontier hashes for which the single 2*TIP_HEDGE_DELAY full-block
+        # (MSG_WITNESS_BLOCK) fallback getdata has already been dispatched.
+        self._tip_full_fallback_sent: set[bytes] = set()
         # Wakeup event for sync_loop so header/block/disconnect events wake it
         # immediately instead of waiting out the idle sleep.
         self._sync_wakeup: asyncio.Event | None = None
@@ -1942,7 +1945,11 @@ class BlockSync:
             _d = getattr(self, _dict_attr, None)
             if _d is not None:
                 _d.pop(block_hash, None)
-        for _set_attr in ("_connecting_hashes", "_inv_fetched_blocks"):
+        for _set_attr in (
+            "_connecting_hashes",
+            "_inv_fetched_blocks",
+            "_tip_full_fallback_sent",
+        ):
             _s = getattr(self, _set_attr, None)
             if _s is not None:
                 _s.discard(block_hash)
@@ -1958,6 +1965,8 @@ class BlockSync:
         old = self._block_request_peer.pop(block_hash, None)
         self.requested_blocks.pop(block_hash, None)
         self._h1_last_issue.pop(block_hash, None)
+        self._tip_hedged_peers.pop(block_hash, None)
+        self._tip_full_fallback_sent.discard(block_hash)
         return old
 
     def _pick_peer_for_head(
@@ -2277,6 +2286,7 @@ class BlockSync:
             self._block_source_peer_addr.pop(bh, None)
             self._block_request_attempts.pop(bh, None)
             self._tip_hedged_peers.pop(bh, None)
+            self._tip_full_fallback_sent.discard(bh)
 
         # Scrub any Peer references to the disconnected peer from
         # _last_stalled_peer and _tip_hedged_peers so the Peer object (and
@@ -2299,6 +2309,7 @@ class BlockSync:
                 hedged.discard(p)
             if not hedged:
                 self._tip_hedged_peers.pop(bh, None)
+                self._tip_full_fallback_sent.discard(bh)
 
         if self._header_sync_peer is not None and (
             f"{getattr(self._header_sync_peer, 'host', '?')}:"
@@ -2344,12 +2355,64 @@ class BlockSync:
                 self._block_request_peer.pop(bh, None)
                 self._h1_last_issue.pop(bh, None)
                 self._tip_hedged_peers.pop(bh, None)
+                self._tip_full_fallback_sent.discard(bh)
                 self._last_stalled_peer[bh] = peer
                 rotated = True
         if rotated:
             self._wake_sync_loop()
             if self._validated_headers:
                 await self._request_next_blocks()
+
+    def _record_tip_full_fallback_sent(self, block_hash: bytes) -> None:
+        """Track a dispatched full-block fallback for *block_hash* (bounded)."""
+        if len(self._tip_full_fallback_sent) >= 256:
+            self._tip_full_fallback_sent.clear()
+        self._tip_full_fallback_sent.add(block_hash)
+
+    def _demote_slow_hedged_primary(
+        self,
+        block_hash: bytes,
+        delivering_peer: Peer | None,
+        req_ts: float | None,
+    ) -> bool:
+        """Demote the primary peer when a hedged peer delivers tip+1 first
+        after the primary stalled past the hedge window.
+
+        Prevents a silent inbound header-crawler from retaining score=100 and
+        winning H1 on every subsequent block just because the hedge rescued
+        the block before HEAD_TIMEOUT (128 s).
+        """
+        if delivering_peer is None or req_ts is None:
+            return False
+        primary = self._block_request_peer.get(block_hash)
+        if primary is None or primary is delivering_peer:
+            return False
+        if block_hash not in self._tip_hedged_peers:
+            return False
+        if (
+            getattr(self.peer_manager, "_connect_only", False) is True
+            or getattr(primary, "is_manual", False) is True
+            or getattr(primary, "noban", False) is True
+        ):
+            return False
+        elapsed = time.time() - req_ts
+        primary_inbound = bool(getattr(primary, "inbound", False))
+        if elapsed >= TIP_HEDGE_DELAY or (primary_inbound and elapsed >= 0.5):
+            primary.adjust_score(-5)
+            logger.info(
+                "At-tip hedge rescued %s from %s:%s after %.2fs; demoted "
+                "non-delivering primary %s:%s (inbound=%s, score=%s)",
+                block_hash.hex()[:12],
+                getattr(delivering_peer, "host", "?"),
+                getattr(delivering_peer, "port", "?"),
+                elapsed,
+                getattr(primary, "host", "?"),
+                getattr(primary, "port", "?"),
+                primary_inbound,
+                getattr(primary, "score", "?"),
+            )
+            return True
+        return False
 
     def accept_compact_block(
         self,
@@ -2404,11 +2467,15 @@ class BlockSync:
         self._compact_origin_hashes.add(block_hash)
         if peer is not None:
             self._block_source_peer_addr[block_hash] = f"{peer.host}:{peer.port}"
+        req_ts = self.requested_blocks.get(block_hash)
+        if peer is not None:
+            self._demote_slow_hedged_primary(block_hash, peer, req_ts)
         self.requested_blocks.pop(block_hash, None)
         self._block_request_peer.pop(block_hash, None)
         self._block_request_attempts.pop(block_hash, None)
         self._h1_last_issue.pop(block_hash, None)
         self._tip_hedged_peers.pop(block_hash, None)
+        self._tip_full_fallback_sent.discard(block_hash)
         self._blk_buffered += 1
 
         async def _enqueue_and_drain() -> None:
@@ -2950,6 +3017,8 @@ class BlockSync:
                     await peer.send_message(getdata.to_network_message(network))
                     for _, bh in blocks_to_request:
                         self._block_request_peer[bh] = peer
+                    if len(self._validated_headers) <= 8:
+                        self._wake_sync_loop()
                     logger.info(
                         f"Requested {len(blocks_to_request)} blocks directly "
                         f"from {peer.host}:{peer.port} (inv-triggered)"
@@ -3055,18 +3124,27 @@ class BlockSync:
             # solicited redelivery (we still want it; the validated-header
             # queue includes its hash) from a genuinely-already-have-it
             # spontaneous duplicate.
-            was_requested = block_hash in self.requested_blocks
+            req_ts = self.requested_blocks.get(block_hash)
+            was_requested = req_ts is not None
+            prev_hash = bytes(payload[4:36])
+            if (
+                peer is not None
+                and not self.is_block_failed(block_hash)
+                and not self.is_block_failed(prev_hash)
+                and block_hash not in getattr(self, "_perm_rejected_blocks", ())
+            ):
+                self._demote_slow_hedged_primary(block_hash, peer, req_ts)
             if was_requested:
                 del self.requested_blocks[block_hash]
             self._block_request_peer.pop(block_hash, None)
             self._h1_last_issue.pop(block_hash, None)
             self._tip_hedged_peers.pop(block_hash, None)
+            self._tip_full_fallback_sent.discard(block_hash)
 
             # Core AcceptBlock -> AcceptBlockHeader: refuse any block flagged
             # BLOCK_FAILED_* ("duplicate-invalid") or whose parent is flagged
             # ("bad-prevblk", marking the child failed) BEFORE fork-body or
             # IBD buffering so redelivered bytes can never be re-admitted.
-            prev_hash = bytes(payload[4:36])
             if self.is_block_failed(block_hash) or self.is_block_failed(prev_hash):
                 cached = self.is_block_failed(block_hash)
                 if not cached:
@@ -3709,6 +3787,7 @@ class BlockSync:
             self._h1_last_issue.clear()
             self._last_stalled_peer.clear()
             self._tip_hedged_peers.clear()
+            self._tip_full_fallback_sent.clear()
             self._block_source_peer_addr.clear()
             self._compact_origin_hashes.clear()
             self._compact_failed_hashes.clear()
@@ -7951,6 +8030,7 @@ class BlockSync:
         if frontier_hash not in self.requested_blocks:
             self.requested_blocks[frontier_hash] = now
             self._record_first_request_time(frontier_hash, now)
+            self._wake_sync_loop()
         self._h1_last_issue[frontier_hash] = now
         self._block_request_peer[frontier_hash] = peer
         logger.warning(
@@ -8155,13 +8235,69 @@ class BlockSync:
             # (HEAD_TIMEOUT).  H1 re-getdata to the same --connect feeder
             # every 5s was the 481807→515000 re-request/fork loop.
             if frontier_hash in self.requested_blocks and holder_live:
-                # HOL is already in flight on a live peer: wait for it (or
-                # for _handle_timeouts' stall timeout).  No duplicate
-                # getdata, and no "eviction" of that peer's other
-                # in-flight bodies -- they are already on the wire and
-                # will be delivered regardless (Core never cancels an
-                # in-flight block to reorder the queue).
-                pass
+                # If tip+1 is currently held only by an inbound peer (e.g., an
+                # inbound header-crawler that won the 1 ms announcement race)
+                # and an outbound announcer has now announced tip+1, immediately
+                # dispatch the single hedged getdata to the top-ranked outbound
+                # announcer (Core HeadersDirectFetchBlocks outbound preference)
+                # rather than waiting TIP_HEDGE_DELAY.
+                if (
+                    at_tip
+                    and getattr(current_peer, "inbound", False)
+                    and not self._tip_hedged_peers.get(frontier_hash)
+                ):
+                    outbound_announcers = []
+                    for p in frontier_order:
+                        if getattr(p, "inbound", False) or p is current_peer:
+                            continue
+                        try:
+                            if int(getattr(p, "synced_headers", -1)) >= frontier_height:
+                                outbound_announcers.append(p)
+                        except (TypeError, ValueError):
+                            continue
+                    if outbound_announcers:
+                        hedge_peer = outbound_announcers[0]
+                        req_inv_type = (
+                            INV_TYPE_COMPACT_BLOCK
+                            if self._should_request_compact_block(
+                                hedge_peer, frontier_hash, True
+                            )
+                            else MSG_WITNESS_BLOCK
+                        )
+                        hedged_set = self._tip_hedged_peers.setdefault(
+                            frontier_hash, set()
+                        )
+                        hedged_set.add(hedge_peer)
+                        try:
+                            self.note_block_requested(frontier_hash)
+                            getdata = GetDataMessage(
+                                inventory=[(req_inv_type, frontier_hash)]
+                            )
+                            await hedge_peer.send_message(
+                                getdata.to_network_message(network)
+                            )
+                            if req_inv_type == MSG_WITNESS_BLOCK:
+                                self._record_tip_full_fallback_sent(frontier_hash)
+                            self._wake_sync_loop()
+                            logger.info(
+                                "At-tip immediate outbound hedge: requested tip+1 %s "
+                                "(inv_type=%d) from outbound announcer %s:%s while "
+                                "held by inbound primary %s:%s",
+                                frontier_hash.hex()[:12],
+                                req_inv_type,
+                                hedge_peer.host,
+                                hedge_peer.port,
+                                current_peer.host,
+                                current_peer.port,
+                            )
+                        except Exception as e:
+                            hedged_set.discard(hedge_peer)
+                            if not hedged_set:
+                                self._tip_hedged_peers.pop(frontier_hash, None)
+                            logger.debug(
+                                "At-tip immediate outbound hedge send to %s:%s failed: %s",
+                                hedge_peer.host, hedge_peer.port, e,
+                            )
             else:
                 last_h1 = self._h1_last_issue.get(frontier_hash)
                 if last_h1 is None:
@@ -8217,6 +8353,8 @@ class BlockSync:
                             if frontier_hash not in self.requested_blocks:
                                 self.requested_blocks[frontier_hash] = now
                                 self._record_first_request_time(frontier_hash, now)
+                                if at_tip:
+                                    self._wake_sync_loop()
                             self._h1_last_issue[frontier_hash] = now
                             self._block_request_peer[frontier_hash] = frontier_peer
                             logger.info(
@@ -8374,6 +8512,8 @@ class BlockSync:
             self.requested_blocks[bh] = now
             self._record_first_request_time(bh, now)
             self._block_request_peer[bh] = target
+            if at_tip:
+                self._wake_sync_loop()
 
         peer_load = Counter(self._block_request_peer.values())
         tail_per_peer, tail_assigned = _distribute_blocks_round_robin(
@@ -9647,6 +9787,7 @@ class BlockSync:
         self._block_request_attempts.pop(block_hash, None)
         self._last_stalled_peer.pop(block_hash, None)
         self._tip_hedged_peers.pop(block_hash, None)
+        self._tip_full_fallback_sent.discard(block_hash)
         if first_req is not None:
             lat_s = connect_time - first_req
             if lat_s < 0:
@@ -9853,21 +9994,32 @@ class BlockSync:
                             )
                             hedge_peer = hedge_candidates[0]
                             network = getattr(self.peer_manager, "network", "mainnet")
+                            req_inv_type = (
+                                INV_TYPE_COMPACT_BLOCK
+                                if self._should_request_compact_block(
+                                    hedge_peer, frontier_hash, True
+                                )
+                                else MSG_WITNESS_BLOCK
+                            )
                             # Reserve before awaiting send_message to prevent
                             # concurrent ticks from issuing duplicate hedges.
                             hedged_set = self._tip_hedged_peers.setdefault(frontier_hash, set())
                             hedged_set.add(hedge_peer)
                             try:
+                                self.note_block_requested(frontier_hash)
                                 getdata = GetDataMessage(
-                                    inventory=[(MSG_WITNESS_BLOCK, frontier_hash)]
+                                    inventory=[(req_inv_type, frontier_hash)]
                                 )
                                 await hedge_peer.send_message(
                                     getdata.to_network_message(network)
                                 )
+                                if req_inv_type == MSG_WITNESS_BLOCK:
+                                    self._record_tip_full_fallback_sent(frontier_hash)
                                 logger.info(
-                                    "At-tip hedge: requested tip+1 %s from second "
+                                    "At-tip hedge: requested tip+1 %s (inv_type=%d) from second "
                                     "announcer %s:%s after %.1fs on primary",
                                     frontier_hash.hex()[:12],
+                                    req_inv_type,
                                     hedge_peer.host,
                                     hedge_peer.port,
                                     now - req_ts,
@@ -9879,6 +10031,58 @@ class BlockSync:
                                 logger.debug(
                                     "At-tip hedge send to %s:%s failed: %s",
                                     hedge_peer.host, hedge_peer.port, e,
+                                )
+                    elif (
+                        (now - req_ts) >= (2.0 * TIP_HEDGE_DELAY)
+                        and frontier_hash not in self._tip_full_fallback_sent
+                    ):
+                        # Airtight full-block fallback: if tip+1 was hedged with
+                        # INV_TYPE_COMPACT_BLOCK and is still neither buffered nor
+                        # connecting after 2*TIP_HEDGE_DELAY (e.g., compact block
+                        # or blocktxn stalled/dropped), allow ONE MSG_WITNESS_BLOCK
+                        # fallback getdata to the best outbound/announcer peer.
+                        fallback_candidates = [
+                            p for p in self.peer_manager.get_all_ready_peers()
+                            if isinstance(p, Peer)
+                            and p.is_connected()
+                            and p is not current_peer
+                            and _can_serve_block_at(p, frontier_height)
+                            and getattr(p, "synced_headers", -1) >= frontier_height
+                        ]
+                        if fallback_candidates:
+                            fallback_candidates.sort(
+                                key=lambda p: (
+                                    1 if getattr(p, "inbound", False) else 0,
+                                    1 if p in already_hedged else 0,
+                                    _tip_peer_sort_key(p, self.peer_manager),
+                                )
+                            )
+                            fb_peer = fallback_candidates[0]
+                            network = getattr(self.peer_manager, "network", "mainnet")
+                            # Reserve before awaiting send_message so concurrent
+                            # ticks cannot issue a second fallback.
+                            self._record_tip_full_fallback_sent(frontier_hash)
+                            try:
+                                self.note_block_requested(frontier_hash)
+                                getdata = GetDataMessage(
+                                    inventory=[(MSG_WITNESS_BLOCK, frontier_hash)]
+                                )
+                                await fb_peer.send_message(
+                                    getdata.to_network_message(network)
+                                )
+                                logger.info(
+                                    "At-tip full-block fallback: requested tip+1 %s "
+                                    "(MSG_WITNESS_BLOCK) from %s:%s after %.1fs",
+                                    frontier_hash.hex()[:12],
+                                    fb_peer.host,
+                                    fb_peer.port,
+                                    now - req_ts,
+                                )
+                            except Exception as e:
+                                self._tip_full_fallback_sent.discard(frontier_hash)
+                                logger.debug(
+                                    "At-tip full-block fallback send to %s:%s failed: %s",
+                                    fb_peer.host, fb_peer.port, e,
                                 )
             return
 
